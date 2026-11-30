@@ -22,6 +22,7 @@ import '@formatjs/intl-pluralrules/locale-data/de.js';
 import '@formatjs/intl-pluralrules/locale-data/es.js';
 import '@formatjs/intl-pluralrules/locale-data/it.js';
 import '@formatjs/intl-pluralrules/locale-data/ru.js';
+import '@formatjs/intl-pluralrules/locale-data/pt.js';
 import '@formatjs/intl-pluralrules/locale-data/zh.js';
 
 import '@formatjs/intl-numberformat/polyfill-force.js';
@@ -31,6 +32,7 @@ import '@formatjs/intl-numberformat/locale-data/de.js';
 import '@formatjs/intl-numberformat/locale-data/es.js';
 import '@formatjs/intl-numberformat/locale-data/it.js';
 import '@formatjs/intl-numberformat/locale-data/ru.js';
+import '@formatjs/intl-numberformat/locale-data/pt.js';
 import '@formatjs/intl-numberformat/locale-data/zh.js';
 
 import '@formatjs/intl-datetimeformat/polyfill-force.js';
@@ -41,6 +43,7 @@ import '@formatjs/intl-datetimeformat/locale-data/de.js';
 import '@formatjs/intl-datetimeformat/locale-data/es.js';
 import '@formatjs/intl-datetimeformat/locale-data/it.js';
 import '@formatjs/intl-datetimeformat/locale-data/ru.js';
+import '@formatjs/intl-datetimeformat/locale-data/pt.js';
 import '@formatjs/intl-datetimeformat/locale-data/zh.js';
 
 import i18next from 'i18next';
@@ -72,6 +75,7 @@ import de from './locales/de.json';
 import es from './locales/es.json';
 import it from './locales/it.json';
 import ru from './locales/ru.json';
+import pt from './locales/pt.json';
 import zhHans from './locales/zh-Hans.json';
 import zhHant from './locales/zh-Hant.json';
 import ja from './locales/ja.json';
@@ -87,6 +91,7 @@ const localeResources: Record<string, { translation: Record<string, string> }> =
   es: { translation: es },
   it: { translation: it },
   ru: { translation: ru },
+  pt: { translation: pt },
   'zh-Hans': { translation: zhHans },
   'zh-Hant': { translation: zhHant },
   ja: { translation: ja },
