@@ -11,9 +11,12 @@ jest.mock('../../store/persistence/rehydrate', () => ({
 
 // Playback hands off to the app's playTrack; the handler tests assert that hand-off.
 const mockPlayTrack = jest.fn(async (..._args: unknown[]) => {});
+const mockResolvePlaybackResumption = jest.fn(async () => ({ tracks: [] }) as unknown);
 jest.mock('../playerService', () => ({
   playTrack: (...a: unknown[]) => mockPlayTrack(...a),
   initPlayer: async () => {},
+  resolvePlaybackResumption: () => mockResolvePlaybackResumption(),
+  NO_PLAYBACK_RESUMPTION: { tracks: [], startIndex: 0, startPositionSec: 0 },
 }));
 jest.mock('../playerHelpers', () => ({
   buildPlayableQueue: async (q: Array<{ id: string }>) => ({
@@ -60,6 +63,8 @@ import { clearKvStorage } from '../../store/persistence/kvStorage';
 import { markLogoutPending } from '../../store/logoutPending';
 import { musicCacheStore } from '../../store/musicCacheStore';
 import { fetchAlbumDetail, fetchPlaylistDetail } from '../detailFetchService';
+import { clearReidMarker, setReidState } from '../navidromeReid/reidMarker';
+import { serverInfoStore } from '../../store/serverInfoStore';
 
 const korn = { id: 'sk', title: 'Freak on a Leash', artist: 'Korn', albumId: 'al-1' };
 const other = { id: 'so', title: 'Freak on a Leash', artist: 'Other Band', albumId: 'al-2' };
@@ -85,6 +90,7 @@ beforeEach(() => {
   mockPerformOnlineSearch.mockReset();
   mockGetOfflineSongsByGenre.mockReset().mockReturnValue([]);
   mockPlayTrack.mockClear();
+  mockResolvePlaybackResumption.mockClear();
   mockLogVoiceSearch.mockReset();
   mockRehydrateAllStores.mockClear();
   authStore.setState({ isLoggedIn: true });
@@ -380,6 +386,26 @@ describe('the registered playback handler', () => {
     expect(warn).toHaveBeenCalledWith('[headlessMediaService] ensureHeadlessDataReady failed:', err);
     expect(songs.map((s: any) => s.id)).toEqual(['sk']);
   });
+
+  it('playback resumption: hands back the saved queue', async () => {
+    const saved = { tracks: [{ id: 's1' }], startIndex: 0, startPositionSec: 7 };
+    mockResolvePlaybackResumption.mockResolvedValueOnce(saved);
+
+    expect(await handler.onPlaybackResumptionRequest()).toBe(saved);
+  });
+
+  it('playback resumption: resumes nothing while a Navidrome re-key is pending', async () => {
+    serverInfoStore.setState({ serverType: 'navidrome', serverVersion: '0.64.0 (abc)' } as any);
+    setReidState('pending');
+    try {
+      expect((await handler.onPlaybackResumptionRequest()).tracks).toEqual([]);
+      // Resolving would prune the saved queue down to what is playable.
+      expect(mockResolvePlaybackResumption).not.toHaveBeenCalled();
+    } finally {
+      clearReidMarker();
+      serverInfoStore.setState({ serverType: null, serverVersion: null } as any);
+    }
+  });
 });
 
 describe('headless with no session ready', () => {
@@ -412,10 +438,12 @@ describe('headless with no session ready', () => {
     expect(await handler.onSearchRequest('freak')).toEqual([]);
     expect(await handler.onPlayFromIdRequest('search:0')).toEqual([]);
     expect(await handler.onPlayFromSearchRequest(req({ query: 'freak' }))).toEqual([]);
+    expect((await handler.onPlaybackResumptionRequest()).tracks).toEqual([]);
     await dispatchVoiceSearchRequest(req({ query: 'freak' }));
 
     expect(mockSearchLibrary).not.toHaveBeenCalled();
     expect(mockPlayTrack).not.toHaveBeenCalled();
+    expect(mockResolvePlaybackResumption).not.toHaveBeenCalled();
     expect(mockRehydrateAllStores).not.toHaveBeenCalled();
   });
 

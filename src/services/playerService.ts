@@ -12,6 +12,7 @@
 import { AppState, Platform } from 'react-native';
 import i18n from '../i18n/i18n';
 import { getTrackPlayer, getEqualizer } from 'react-native-queue-player';
+import type { PlaybackResumption, TrackItem } from 'react-native-queue-player';
 
 import { type EffectiveFormat } from '../types/audio';
 import {
@@ -88,6 +89,8 @@ const trackPlaylistMap = new Map<string, string>();
 let hydrationPromise: Promise<void> | null = null;
 /** Pending resume position from a persisted-queue restore, consumed by hydrate. */
 let pendingResumePosition: { trackId: string; position: number } | null = null;
+/** Set once a media-button resumption has seeded the store from the persisted queue. */
+let mediaButtonResumptionStarted = false;
 
 /* --- Playback-report scrobble guard: exactly one report per playthrough.
  * `activeScrobbleIndex` = the track whose current play the guard tracks;
@@ -346,6 +349,8 @@ export function restorePersistedQueueAfterBoot(): void {
     adoptLiveEngineSession();
     return;
   }
+  // A media-button resumption already seeded the store, and RNQP loads its queue.
+  if (mediaButtonResumptionStarted) return;
   const needsHydration = restorePersistedQueue();
   if (needsHydration) {
     hydrationPromise = hydrateRestoredQueue().finally(() => {
@@ -404,63 +409,118 @@ function restorePersistedQueue(): boolean {
   }
 }
 
+/** A restored queue ready to load: the engine tracks, where to start, the saved offset. */
+interface RestoredQueue {
+  tracks: TrackItem[];
+  startIndex: number;
+  positionSec: number;
+}
+
+/**
+ * Build the engine tracks for the queue `restorePersistedQueue()` seeded. Returns null
+ * when nothing is playable (offline + no cached files), after clearing the stale queue.
+ * The prerequisite waits are load-bearing: they resolve local URIs / cover-art auth /
+ * the iOS SSL proxy, so downloaded songs use local files rather than server URLs that
+ * stall offline.
+ */
+async function prepareRestoredQueue(): Promise<RestoredQueue | null> {
+  await waitForTrackMapsReady();
+  await ensureCoverArtAuth();
+  // (iOS) register the self-signed streaming proxy BEFORE building tracks, so
+  // getStreamUrl resolves to the loopback proxy rather than a raw self-signed
+  // https URL. No-op when no self-signed host is configured.
+  if (Platform.OS === 'ios') {
+    await syncProxyUpstreams();
+  }
+
+  const originalIndex = playerStore.getState().currentTrackIndex ?? 0;
+  const originalChild = currentChildQueue[originalIndex] ?? null;
+  const resume = pendingResumePosition;
+  pendingResumePosition = null;
+
+  const { rnTracks, filteredQueue } = await buildPlayableQueue(currentChildQueue);
+  if (rnTracks.length === 0) {
+    // Nothing playable (offline + no cached files) — clear the stale queue.
+    playbackToastStore.getState().fail();
+    await clearPlayerStateInternal();
+    return null;
+  }
+
+  const pruned = filteredQueue.length !== currentChildQueue.length;
+  if (pruned) {
+    currentChildQueue = filteredQueue;
+    playerStore.getState().setQueue(filteredQueue);
+  }
+
+  // Translate the restored current track onto the filtered queue.
+  let startIndex = 0;
+  if (originalChild) {
+    const idx = filteredQueue.findIndex((c) => c.id === originalChild.id);
+    if (idx !== -1) startIndex = idx;
+  }
+
+  if (pruned) persistQueue(filteredQueue, startIndex);
+
+  const positionSec =
+    resume && filteredQueue[startIndex]?.id === resume.trackId && resume.position > 0
+      ? resume.position
+      : 0;
+  return { tracks: rnTracks, startIndex, positionSec };
+}
+
 /**
  * Load the restored queue into the native engine with a single atomic
- * `setQueue(tracks, startIndex)`, which does NOT auto-play. The prerequisite waits
- * are load-bearing: they resolve local URIs / cover-art auth / the iOS SSL proxy, so
- * downloaded songs use local files rather than server URLs that stall offline.
+ * `setQueue(tracks, startIndex)`, which does NOT auto-play.
  */
 async function hydrateRestoredQueue(): Promise<void> {
   try {
-    await waitForTrackMapsReady();
-    await ensureCoverArtAuth();
-    // (iOS) register the self-signed streaming proxy BEFORE building tracks, so
-    // getStreamUrl resolves to the loopback proxy rather than a raw self-signed
-    // https URL. No-op when no self-signed host is configured.
-    if (Platform.OS === 'ios') {
-      await syncProxyUpstreams();
+    const restored = await prepareRestoredQueue();
+    if (!restored) return;
+    await tp.setQueue(restored.tracks, restored.startIndex);
+    if (restored.positionSec > 0) {
+      await tp.seekTo(restored.positionSec);
     }
-
-    const originalIndex = playerStore.getState().currentTrackIndex ?? 0;
-    const originalChild = currentChildQueue[originalIndex] ?? null;
-    const resume = pendingResumePosition;
-    pendingResumePosition = null;
-
-    const { rnTracks, filteredQueue } = await buildPlayableQueue(currentChildQueue);
-    if (rnTracks.length === 0) {
-      // Nothing playable (offline + no cached files) — clear the stale queue.
-      playbackToastStore.getState().fail();
-      await clearPlayerStateInternal();
-      return;
-    }
-
-    const pruned = filteredQueue.length !== currentChildQueue.length;
-    if (pruned) {
-      currentChildQueue = filteredQueue;
-      playerStore.getState().setQueue(filteredQueue);
-    }
-
-    // Translate the restored current track onto the filtered queue.
-    let startIndex = 0;
-    if (originalChild) {
-      const idx = filteredQueue.findIndex((c) => c.id === originalChild.id);
-      if (idx !== -1) startIndex = idx;
-    }
-
-    await tp.setQueue(rnTracks, startIndex);
-    if (
-      resume &&
-      filteredQueue[startIndex]?.id === resume.trackId &&
-      resume.position > 0
-    ) {
-      await tp.seekTo(resume.position);
-    }
-
-    if (pruned) persistQueue(filteredQueue, startIndex);
   } catch (e) {
     console.warn('[Player] Queue hydration failed:', e);
     throw e;
   }
+}
+
+/** The `onPlaybackResumptionRequest` answer for "nothing to resume". */
+export const NO_PLAYBACK_RESUMPTION: PlaybackResumption = {
+  tracks: [],
+  startIndex: 0,
+  startPositionSec: 0,
+};
+
+/**
+ * The saved queue for RNQP's `onPlaybackResumptionRequest` (a media-button press that
+ * cold-starts the app). Seeds the store like the boot restore, but hands the tracks to
+ * the native side, which loads them and starts playback. `NO_PLAYBACK_RESUMPTION` when
+ * there is no saved queue or nothing in it is playable. A later UI boot in the same
+ * process does not restore again; it adopts the resumed session.
+ */
+export async function resolvePlaybackResumption(): Promise<PlaybackResumption> {
+  await awaitHydration();
+  if (!restorePersistedQueue()) return NO_PLAYBACK_RESUMPTION;
+  mediaButtonResumptionStarted = true;
+  const pending = prepareRestoredQueue();
+  // Callers that touch the queue wait for this, as they do for the boot restore.
+  hydrationPromise = pending
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .finally(() => {
+      hydrationPromise = null;
+    });
+  const restored = await pending;
+  if (!restored) return NO_PLAYBACK_RESUMPTION;
+  return {
+    tracks: restored.tracks,
+    startIndex: restored.startIndex,
+    startPositionSec: restored.positionSec,
+  };
 }
 
 /** Await any in-flight cold-start hydration before touching the native queue. */
@@ -746,6 +806,7 @@ async function clearPlayerStateInternal(): Promise<void> {
   pendingResumePosition = null;
   currentChildQueue = [];
   trackPlaylistMap.clear();
+  mediaButtonResumptionStarted = false;
 
   await tp.clearQueue();
   clearPersistedQueue();

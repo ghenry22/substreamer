@@ -1,0 +1,1900 @@
+diff --git a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/BrowseCallbackRegistry.kt b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/BrowseCallbackRegistry.kt
+index 351b558..8093fb8 100644
+--- a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/BrowseCallbackRegistry.kt
++++ b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/BrowseCallbackRegistry.kt
+@@ -53,6 +53,11 @@ internal class BrowseCallbackRegistry {
+   private val onPlayFromIdRequestSlot =
+     MutableStateFlow<((mediaId: String) -> Promise<Promise<Array<TrackItem>>>)?>(null)
+ 
++  // Playback resumption — invoked when a play request (cold-start
++  // media button, controller play) finds nothing loaded.
++  private val onPlaybackResumptionRequestSlot =
++    MutableStateFlow<(() -> Promise<Promise<PlaybackResumption>>)?>(null)
++
+   // Connection lifecycle — fired when a known headless-eligible
+   // controller (Auto / Wear / Assistant) binds to the session.
+   private val onCarConnectSlot = MutableStateFlow<(() -> Unit)?>(null)
+@@ -81,6 +86,10 @@ internal class BrowseCallbackRegistry {
+     callback: (mediaId: String) -> Promise<Promise<Array<TrackItem>>>
+   ): () -> Unit = registerSlot(onPlayFromIdRequestSlot, callback)
+ 
++  fun registerOnPlaybackResumptionRequest(
++    callback: () -> Promise<Promise<PlaybackResumption>>
++  ): () -> Unit = registerSlot(onPlaybackResumptionRequestSlot, callback)
++
+   fun registerOnCarConnect(callback: () -> Unit): () -> Unit =
+     registerSlot(onCarConnectSlot, callback)
+ 
+@@ -95,6 +104,7 @@ internal class BrowseCallbackRegistry {
+   fun searchRequestCallback() = onSearchRequestSlot.value
+   fun playFromSearchRequestCallback() = onPlayFromSearchRequestSlot.value
+   fun playFromIdRequestCallback() = onPlayFromIdRequestSlot.value
++  fun playbackResumptionRequestCallback() = onPlaybackResumptionRequestSlot.value
+   fun carConnectCallback() = onCarConnectSlot.value
+   fun carDisconnectCallback() = onCarDisconnectSlot.value
+   fun serviceReadyCallback() = onServiceReadySlot.value
+@@ -110,6 +120,9 @@ internal class BrowseCallbackRegistry {
+   suspend fun awaitPlayFromIdRequestCallback() =
+     onPlayFromIdRequestSlot.filterNotNull().first()
+ 
++  suspend fun awaitPlaybackResumptionRequestCallback() =
++    onPlaybackResumptionRequestSlot.filterNotNull().first()
++
+   suspend fun awaitCarConnectCallback() =
+     onCarConnectSlot.filterNotNull().first()
+ 
+@@ -118,6 +131,7 @@ internal class BrowseCallbackRegistry {
+     onSearchRequestSlot.value = null
+     onPlayFromSearchRequestSlot.value = null
+     onPlayFromIdRequestSlot.value = null
++    onPlaybackResumptionRequestSlot.value = null
+     onCarConnectSlot.value = null
+     onCarDisconnectSlot.value = null
+     onServiceReadySlot.value = null
+diff --git a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackService.kt b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackService.kt
+index 52304d2..82ce489 100644
+--- a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackService.kt
++++ b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackService.kt
+@@ -9,13 +9,17 @@ import android.content.Context
+ import android.app.Service
+ import android.content.Intent
+ import android.content.IntentFilter
++import android.content.pm.ServiceInfo
+ import android.media.AudioManager
+ import android.os.Binder
+ import android.os.Build
+ import android.os.Handler
+ import android.os.IBinder
+ import android.os.Looper
++import androidx.core.app.NotificationCompat
++import androidx.core.app.ServiceCompat
+ import androidx.core.content.ContextCompat
++import androidx.annotation.MainThread
+ import androidx.annotation.VisibleForTesting
+ import androidx.media3.common.MediaItem
+ import androidx.media3.common.Player
+@@ -28,12 +32,16 @@ import androidx.media3.session.CommandButton
+ import androidx.media3.session.MediaLibraryService
+ import androidx.media3.session.MediaLibraryService.MediaLibrarySession
+ import androidx.media3.session.MediaSession
++import androidx.media3.session.MediaSessionService
++import com.google.common.util.concurrent.Futures
+ import com.google.common.util.concurrent.ListenableFuture
+ import com.google.common.util.concurrent.MoreExecutors
+ import com.google.common.util.concurrent.SettableFuture
+ import com.margelo.nitro.core.Promise
+ import com.margelo.nitro.queueplayer.cast.PlaybackStateRouter
+ import java.util.UUID
++import kotlin.coroutines.resume
++import kotlin.coroutines.resumeWithException
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.launch
+@@ -347,6 +355,10 @@ class PlaybackService : HeadlessJsMediaService() {
+       this@PlaybackService.dispatchPlayFromIdToJsFireOnly(mediaId)
+     }
+ 
++    override fun onPlaybackResumptionRequest():
++      ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
++      this@PlaybackService.dispatchPlaybackResumption()
++
+     override fun enqueuePendingBrowseRequest(parentId: String) {
+       this@PlaybackService.pendingBrowseRequests.enqueue(parentId)
+     }
+@@ -1026,8 +1038,20 @@ class PlaybackService : HeadlessJsMediaService() {
+     castPlayer.release()
+   }
+ 
+-  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
+-    mediaSession
++  /**
++   * A cold media-button start (JS not wired, nothing loaded) came through
++   * `startForegroundService`, so this service owes a `startForeground` call.
++   * [dispatchPlaybackResumption] consumes the flag on the resulting play.
++   */
++  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
++    val isMediaButtonStart = controllerInfo.connectionHints.getString(
++      MediaSessionService.CONNECTION_HINT_KEY_CONTROLLER_INFO_TYPE
++    ) == Intent.ACTION_MEDIA_BUTTON
++    if (isMediaButtonStart && commandHandler == null && !hasMediaQueued()) {
++      pendingMediaButtonStart = true
++    }
++    return mediaSession
++  }
+ 
+   override fun onBind(intent: Intent?): IBinder? {
+     if (intent?.action == ACTION_LOCAL_BIND) {
+@@ -1351,6 +1375,105 @@ class PlaybackService : HeadlessJsMediaService() {
+     return future
+   }
+ 
++  /** Set by [onGetSession]; consumed by [dispatchPlaybackResumption]. */
++  private var pendingMediaButtonStart = false
++
++  /** True while a resumption waits on JS; holds off the idle stopSelf. */
++  private var resumptionPending = false
++
++  @VisibleForTesting
++  internal var resumptionTimeoutMs = HEADLESS_DISPATCH_TIMEOUT_MS
++
++  /**
++   * Ask the JS `onPlaybackResumptionRequest` handler for the queue to resume and
++   * load it for Media3 to play. A media-button start goes foreground first, so the
++   * `startForegroundService` contract holds however long JS takes to boot.
++   */
++  @MainThread
++  internal fun dispatchPlaybackResumption():
++    ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
++    val mediaButtonStart = pendingMediaButtonStart
++    pendingMediaButtonStart = false
++    if (resumptionPending ||
++      (!mediaButtonStart && browseCallbacks.playbackResumptionRequestCallback() == null)
++    ) {
++      return Futures.immediateFuture(PlaybackServiceCallback.EMPTY_RESUMPTION)
++    }
++    if (mediaButtonStart) startForegroundForResumption()
++    resumptionPending = true
++    val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
++    val job = callbackDispatchScope.launch {
++      val resumption: PlaybackResumption? = try {
++        kotlinx.coroutines.withTimeoutOrNull(resumptionTimeoutMs) {
++          val promise = browseCallbacks.playbackResumptionRequestCallback()?.invoke()
++            ?: run {
++              browseCallbacks.awaitPlaybackResumptionRequestCallback()
++              browseCallbacks.playbackResumptionRequestCallback()?.invoke()
++            }
++          promise?.awaitCancellable()?.awaitCancellable()
++        }
++      } catch (t: kotlinx.coroutines.CancellationException) {
++        throw t
++      } catch (t: Throwable) {
++        android.util.Log.w(LOG_TAG, "onPlaybackResumptionRequest threw — nothing to resume", t)
++        null
++      }
++      withContext(Dispatchers.Main) {
++        resumptionPending = false
++        val result = applyPlaybackResumption(resumption)
++        future.set(result)
++        if (mediaButtonStart && result.mediaItems.isEmpty() && !hasMediaQueued()) {
++          android.util.Log.i(LOG_TAG, "Media-button start with nothing to resume; stopping")
++          // Media3 has just called play() on the empty player; a later queue must not auto-start.
++          mediaSession?.player?.pause()
++          stopForeground(Service.STOP_FOREGROUND_REMOVE)
++          stopSelf()
++        }
++      }
++    }
++    future.addListener(
++      Runnable { if (future.isCancelled) job.cancel() },
++      MoreExecutors.directExecutor()
++    )
++    return future
++  }
++
++  /** [Promise.await] ignores cancellation, so a timeout around it never fires. */
++  private suspend fun <T> Promise<T>.awaitCancellable(): T =
++    kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
++      then { if (continuation.isActive) continuation.resume(it) }
++      catch { if (continuation.isActive) continuation.resumeWithException(it) }
++    }
++
++  /** Load [resumption] into the lib's queue and shape it for Media3. */
++  @MainThread
++  @VisibleForTesting
++  internal fun applyPlaybackResumption(
++    resumption: PlaybackResumption?
++  ): MediaSession.MediaItemsWithStartPosition {
++    val tracks = resumption?.tracks?.toList().orEmpty()
++    val player = TrackPlayer.current
++    if (resumption == null || tracks.isEmpty() || player == null) {
++      return PlaybackServiceCallback.EMPTY_RESUMPTION
++    }
++    val startIndex = resumption.startIndex.toInt().coerceIn(0, tracks.size - 1)
++    val items = player.applyResolvedAssistantQueue(tracks, startIndex = startIndex)
++    if (items.isEmpty()) return PlaybackServiceCallback.EMPTY_RESUMPTION
++    val positionMs = (resumption.startPositionSec * 1000).toLong().coerceAtLeast(0L)
++    return MediaSession.MediaItemsWithStartPosition(items, startIndex, positionMs)
++  }
++
++  private fun startForegroundForResumption() {
++    val notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
++      .setSmallIcon(androidx.media3.session.R.drawable.media3_notification_small_icon)
++      .setContentTitle(applicationInfo.loadLabel(packageManager))
++      .setSilent(true)
++      .build()
++    ServiceCompat.startForeground(
++      this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
++    )
++  }
++
+   /**
+    * Fire the consumer's `onCarConnect` callback once it's registered.
+    * The FIRST automotive controller's [onConnect] races the JS-bridge
+@@ -1528,7 +1651,7 @@ class PlaybackService : HeadlessJsMediaService() {
+     // up. The 5s window lets that chain complete; the re-check at
+     // fire time bails if any of the relevant signals (media,
+     // active tasks, connected controllers) have arrived.
+-    if (activeTasks.isEmpty() && !hasMediaQueued()) {
++    if (activeTasks.isEmpty() && !hasMediaQueued() && !resumptionPending) {
+       scheduleIdleStopSelfCheck()
+     }
+   }
+@@ -1538,6 +1661,7 @@ class PlaybackService : HeadlessJsMediaService() {
+   private val stopSelfRunnable = Runnable {
+     if (
+       activeTasks.isEmpty() &&
++      !resumptionPending &&
+       !hasMediaQueued() &&
+       !hasConnectedControllers()
+     ) {
+diff --git a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackServiceCallback.kt b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackServiceCallback.kt
+index d019cfd..af9ccaf 100644
+--- a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackServiceCallback.kt
++++ b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/PlaybackServiceCallback.kt
+@@ -118,6 +118,11 @@ internal class PlaybackServiceCallback(
+      *  track's position. Default no-op. */
+     fun onPlayFromIdRequestNoSync(mediaId: String) {}
+ 
++    /** Resolve the queue to resume for a play request that found
++     *  nothing loaded. Default: nothing to resume. */
++    fun onPlaybackResumptionRequest(): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
++      Futures.immediateFuture(EMPTY_RESUMPTION)
++
+     /** Record a `parentId` whose `onGetChildren` arrived before any
+      *  snapshot had landed. The caller surfaces an empty children
+      *  list to the controller; once the consumer's
+@@ -363,25 +368,19 @@ internal class PlaybackServiceCallback(
+   }
+ 
+   /**
+-   * Cold-start playback resumption: a hardware / Bluetooth media button that
+-   * wakes the service while nothing is loaded. Returns an empty queue by
+-   * design — the lib does not reconstruct a queue here; a consumer that wants
+-   * resume-from-cold restores its own queue on launch via `setQueue`. The
+-   * override exists (rather than being omitted) because Media3 requires a
+-   * declared `MediaButtonReceiver` to pair with an `onPlaybackResumption`.
++   * Playback resumption: a play request (cold-start media button, a
++   * controller's play on an empty session) found nothing loaded. The
++   * environment asks the consumer's JS handler for the saved queue.
++   * Metadata-only requests (`isForPlayback == false`, e.g. System UI's
++   * resumption probe) answer empty without waking JS.
+    */
+   override fun onPlaybackResumption(
+     mediaSession: MediaSession,
+     controller: MediaSession.ControllerInfo,
+     isForPlayback: Boolean
+   ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+-    Futures.immediateFuture(
+-      MediaSession.MediaItemsWithStartPosition(
+-        emptyList(),
+-        androidx.media3.common.C.INDEX_UNSET,
+-        androidx.media3.common.C.TIME_UNSET
+-      )
+-    )
++    if (isForPlayback) environment.onPlaybackResumptionRequest()
++    else Futures.immediateFuture(EMPTY_RESUMPTION)
+ 
+   // endregion
+ 
+@@ -678,6 +677,13 @@ internal class PlaybackServiceCallback(
+      *  across the lib's Android sources. */
+     private const val AUTO_LOG_TAG = "QueuePlayer.Auto"
+ 
++    /** Resumption answer for "nothing to resume". */
++    internal val EMPTY_RESUMPTION = MediaSession.MediaItemsWithStartPosition(
++      emptyList(),
++      androidx.media3.common.C.INDEX_UNSET,
++      androidx.media3.common.C.TIME_UNSET
++    )
++
+     /**
+      * Controller package names that warrant a headless cold-start
+      * of the consumer's React context — Android Auto's projection
+diff --git a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/TrackPlayer.kt b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/TrackPlayer.kt
+index e98db9a..96b8ade 100644
+--- a/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/TrackPlayer.kt
++++ b/node_modules/react-native-queue-player/android/src/main/java/com/margelo/nitro/queueplayer/TrackPlayer.kt
+@@ -1732,11 +1732,14 @@ class TrackPlayer : HybridTrackPlayerSpec(), PlaybackEngineDelegate {
+    *
+    * Returns the [MediaItem] list the framework should set on the
+    * player so the caller can hand it back to Media3 in one shape.
++   * [startIndex] is the replace-path track Media3 will start on, so
++   * `currentTrackIndex` matches the player once it does.
+    */
+   @MainThread
+   internal fun applyResolvedAssistantQueue(
+     newTracks: List<TrackItem>,
+-    append: Boolean = false
++    append: Boolean = false,
++    startIndex: Int = 0
+   ): List<MediaItem> {
+     // `onAddMediaItems` means Media3 will APPEND what this returns, so the
+     // lib's queue has to grow by the same amount. Replacing it here would
+@@ -1759,6 +1762,8 @@ class TrackPlayer : HybridTrackPlayerSpec(), PlaybackEngineDelegate {
+       // An append does not move the listener off what is playing.
+       this.currentTrackIndex = previousIndex
+       pendingTrackChangeReason = null
++    } else if (resolved.isNotEmpty()) {
++      this.currentTrackIndex = startIndex.coerceIn(0, resolved.size - 1)
+     }
+     serviceBinder?.engine?.setWakeMode(pickWakeMode(resolved))
+     rescheduleLookahead()
+@@ -3469,6 +3474,10 @@ class TrackPlayer : HybridTrackPlayerSpec(), PlaybackEngineDelegate {
+     callback: (mediaId: String) -> Promise<Promise<Array<TrackItem>>>
+   ): () -> Unit = deferredRegister { it.registerOnPlayFromIdRequest(callback) }
+ 
++  override fun onPlaybackResumptionRequest(
++    callback: () -> Promise<Promise<PlaybackResumption>>
++  ): () -> Unit = deferredRegister { it.registerOnPlaybackResumptionRequest(callback) }
++
+   // Donation is iOS-only (Siri INVocabulary). Accepted on Android to
+   // keep the cross-platform spec shape consistent; discarded silently.
+   // JSDoc in the .nitro.ts spec documents the asymmetry.
+diff --git a/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceLifecycleTest.kt b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceLifecycleTest.kt
+index 82f5cec..df1797d 100644
+--- a/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceLifecycleTest.kt
++++ b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceLifecycleTest.kt
+@@ -123,6 +123,82 @@ class PlaybackServiceLifecycleTest {
+     }
+   }
+ 
++  private fun mediaPlayIntent() = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
++    putExtra(
++      Intent.EXTRA_KEY_EVENT,
++      KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0),
++    )
++  }
++
++  @Test
++  fun `media-button start goes foreground at once, then stops when nothing resumes`() {
++    val controller = Robolectric.buildService(PlaybackService::class.java).create()
++    try {
++      val service = controller.get()
++      service.resumptionTimeoutMs = 50
++
++      service.onStartCommand(mediaPlayIntent(), 0, 1)
++      shadowOf(Looper.getMainLooper()).idle()
++
++      // Only the typed startForeground overload sets this; stopForeground leaves it.
++      assertEquals(
++        "startForeground is called before JS answers, so startForegroundService cannot ANR",
++        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
++        service.foregroundServiceType,
++      )
++      assertFalse("the service waits for the resumption answer", shadowOf(service).isStoppedBySelf)
++
++      // No JS handler registers, so the wait times out with nothing to resume.
++      val deadline = System.currentTimeMillis() + 5_000
++      while (!shadowOf(service).isStoppedBySelf && System.currentTimeMillis() < deadline) {
++        Thread.sleep(10)
++        shadowOf(Looper.getMainLooper()).idle()
++      }
++      assertTrue("the foreground notification is removed", shadowOf(service).isForegroundStopped)
++      assertTrue("the service stops itself", shadowOf(service).isStoppedBySelf)
++    } finally {
++      controller.destroy()
++    }
++  }
++
++  @Test
++  fun `a second play while a resumption is pending does not start another one`() {
++    val controller = Robolectric.buildService(PlaybackService::class.java).create()
++    try {
++      val service = controller.get()
++      service.onStartCommand(mediaPlayIntent(), 0, 1)
++      shadowOf(Looper.getMainLooper()).idle()
++      // Without the pending guard this handler would be asked, and the future would not be done.
++      service.browseCallbacks.registerOnPlaybackResumptionRequest { error("JS asked twice") }
++
++      val second = service.dispatchPlaybackResumption()
++
++      assertTrue("answered at once, without asking JS again", second.isDone)
++      assertTrue(second.get().mediaItems.isEmpty())
++      assertFalse("the pending resumption keeps the service", shadowOf(service).isStoppedBySelf)
++    } finally {
++      controller.destroy()
++    }
++  }
++
++  @Test
++  fun `media-button start with a queued item keeps the service running`() {
++    val controller = Robolectric.buildService(PlaybackService::class.java).create()
++    try {
++      val service = controller.get()
++      val binder = bindLocal(service)
++      binder.engine.mediaSessionPlayer.addMediaItem(MediaItem.fromUri("http://example.com/a.mp3"))
++      shadowOf(Looper.getMainLooper()).idle()
++
++      service.onStartCommand(mediaPlayIntent(), 0, 1)
++      shadowOf(Looper.getMainLooper()).idle()
++
++      assertFalse("a queued session handles the press", shadowOf(service).isStoppedBySelf)
++    } finally {
++      controller.destroy()
++    }
++  }
++
+   @Test
+   fun `onStartCommand with non-media-button intent is a no-op for the handler`() {
+     val controller = Robolectric.buildService(PlaybackService::class.java).create()
+diff --git a/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceResumptionTest.kt b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceResumptionTest.kt
+new file mode 100644
+index 0000000..354cee4
+--- /dev/null
++++ b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/PlaybackServiceResumptionTest.kt
+@@ -0,0 +1,83 @@
++package com.margelo.nitro.queueplayer
++
++import androidx.media3.common.C
++import androidx.media3.common.util.UnstableApi
++import androidx.test.core.app.ApplicationProvider
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++/**
++ * Robolectric coverage for [PlaybackService.applyPlaybackResumption]: the
++ * JS-resolved queue a media-button cold start resumes into.
++ */
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [34])
++@UnstableApi
++class PlaybackServiceResumptionTest {
++
++  private lateinit var player: TrackPlayer
++  private lateinit var serviceHandle: PlaybackServiceTestHandle
++
++  private fun context() = ApplicationProvider.getApplicationContext<android.content.Context>()
++
++  private fun track(id: String) = TrackItem(
++    id = id, url = "https://example.com/$id.m4a",
++    title = null, artist = null, album = null,
++    duration = null, artworkUrl = null, extras = null,
++    replayGainTrackGain = null, replayGainTrackPeak = null,
++    replayGainAlbumGain = null, replayGainAlbumPeak = null
++  )
++
++  @Before
++  fun setUp() {
++    player = TrackPlayer()
++    serviceHandle = bindPlaybackServiceForTest(player, context())
++    player.configureInternal(
++      PlayerConfig(enableDiagnosticLogs = null, httpHeaders = null, userAgent = null, autoRetries = null, retryBackoffMs = null, networkTimeoutMs = null, audioContentType = null, audioCategoryOptions = null, voiceVocabularyDonationEnabled = null, allowsExternalPlayback = null,  visualizationEnabled = null, clampSeekToBuffered = null, lookaheadCacheMaxSizeMb = null, lookaheadCacheEvictionPolicy = null, progressUpdateIntervalMs = null, backgroundProgressUpdateIntervalMs = null, placeholderArtworkUri = null, skipToPreviousBehavior = null), context()
++    )
++  }
++
++  @After
++  fun tearDown() {
++    player.destroyInternal()
++    serviceHandle.destroy()
++  }
++
++  @Test
++  fun `resumes the saved queue at the saved track and position`() {
++    val result = serviceHandle.service.applyPlaybackResumption(
++      PlaybackResumption(arrayOf(track("a"), track("b"), track("c")), 2.0, 12.5)
++    )
++
++    assertEquals(listOf("a", "b", "c"), result.mediaItems.map { it.mediaId })
++    assertEquals(2, result.startIndex)
++    assertEquals(12_500L, result.startPositionMs)
++    assertEquals("the lib's queue is the resumed one", listOf("a", "b", "c"), player.tracks.map { it.id })
++    assertEquals("the lib's current track matches where Media3 starts", 2, player.currentTrackIndex)
++  }
++
++  @Test
++  fun `clamps an out-of-range start index to the queue`() {
++    val result = serviceHandle.service.applyPlaybackResumption(
++      PlaybackResumption(arrayOf(track("a"), track("b")), 9.0, 0.0)
++    )
++
++    assertEquals(1, result.startIndex)
++    assertEquals(1, player.currentTrackIndex)
++  }
++
++  @Test
++  fun `nothing to resume answers an empty queue`() {
++    for (resumption in listOf(null, PlaybackResumption(emptyArray(), 0.0, 0.0))) {
++      val result = serviceHandle.service.applyPlaybackResumption(resumption)
++      assertTrue(result.mediaItems.isEmpty())
++      assertEquals(C.INDEX_UNSET, result.startIndex)
++    }
++  }
++}
+diff --git a/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/RobolectricServiceBindHelper.kt b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/RobolectricServiceBindHelper.kt
+index 200aa17..1f34aba 100644
+--- a/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/RobolectricServiceBindHelper.kt
++++ b/node_modules/react-native-queue-player/android/src/test/java/com/margelo/nitro/queueplayer/RobolectricServiceBindHelper.kt
+@@ -52,6 +52,9 @@ internal class PlaybackServiceTestHandle(
+   /** The bound service's live engine, for asserting local-path transport. */
+   val engine: PlaybackEngine get() = binder.engine
+ 
++  /** The bound service itself. */
++  val service: PlaybackService get() = controller.get()
++
+   fun destroy() {
+     controller.destroy()
+   }
+diff --git a/node_modules/react-native-queue-player/ios/TrackPlayer+Automotive.swift b/node_modules/react-native-queue-player/ios/TrackPlayer+Automotive.swift
+index cf02fc2..a77e8f1 100644
+--- a/node_modules/react-native-queue-player/ios/TrackPlayer+Automotive.swift
++++ b/node_modules/react-native-queue-player/ios/TrackPlayer+Automotive.swift
+@@ -58,6 +58,14 @@ extension TrackPlayer {
+     return CarPlayCoordinator.shared.bridge.registerOnPlayFromIdRequest(callback)
+   }
+ 
++  // Android-only (Media3 playback resumption). Accepted on iOS to keep the
++  // cross-platform spec shape; never invoked.
++  func onPlaybackResumptionRequest(
++    callback: @escaping () -> Promise<Promise<PlaybackResumption>>
++  ) throws -> () -> Void {
++    return {}
++  }
++
+   // Donation Hybrid method — fire-and-forget into Siri's vocabulary
+   // donation pipeline. Real impl lives in `ios/Siri/VoiceDonation.swift`.
+   // Uses `INVocabulary.setVocabularyStrings(_:of:)` to seed Siri's NLU
+diff --git a/node_modules/react-native-queue-player/lib/module/playbackService.js b/node_modules/react-native-queue-player/lib/module/playbackService.js
+index 7cc11f5..b07ae50 100644
+--- a/node_modules/react-native-queue-player/lib/module/playbackService.js
++++ b/node_modules/react-native-queue-player/lib/module/playbackService.js
+@@ -149,6 +149,9 @@ export function registerPlaybackService(factory) {
+   if (handler.onPlayFromIdRequest) {
+     next.push(player.onPlayFromIdRequest(handler.onPlayFromIdRequest));
+   }
++  if (handler.onPlaybackResumptionRequest) {
++    next.push(player.onPlaybackResumptionRequest(handler.onPlaybackResumptionRequest));
++  }
+   if (handler.onCarConnect) {
+     next.push(player.onCarConnect(handler.onCarConnect));
+   }
+diff --git a/node_modules/react-native-queue-player/lib/typescript/TrackPlayer.nitro.d.ts b/node_modules/react-native-queue-player/lib/typescript/TrackPlayer.nitro.d.ts
+index d0928eb..1c7b962 100644
+--- a/node_modules/react-native-queue-player/lib/typescript/TrackPlayer.nitro.d.ts
++++ b/node_modules/react-native-queue-player/lib/typescript/TrackPlayer.nitro.d.ts
+@@ -1,5 +1,5 @@
+ import type { HybridObject } from 'react-native-nitro-modules';
+-import type { TrackItem, PlayerConfig, PlayerState, BufferState, PlaybackMode, RepeatMode, RemoteControlOptions, StateChangeReason, TrackChangeReason, QueueChangeReason, QueueChangeDelta, TrackSource, PlaybackError, PlayerProgress, SkipCapability, SleepTimerState, LookaheadCacheConfig, CacheStatus, MediaSearchRequest, BrowseItem, BrowseSnapshot, ShuffleResult, NowPlayingFormat, ReplayGainMode, PitchCorrectionMode, ServiceReadyReason, VoiceVocabulary } from './types';
++import type { TrackItem, PlayerConfig, PlayerState, BufferState, PlaybackMode, RepeatMode, RemoteControlOptions, StateChangeReason, TrackChangeReason, QueueChangeReason, QueueChangeDelta, TrackSource, PlaybackError, PlayerProgress, SkipCapability, SleepTimerState, LookaheadCacheConfig, CacheStatus, MediaSearchRequest, PlaybackResumption, BrowseItem, BrowseSnapshot, ShuffleResult, NowPlayingFormat, ReplayGainMode, PitchCorrectionMode, ServiceReadyReason, VoiceVocabulary } from './types';
+ export interface TrackPlayer extends HybridObject<{
+     ios: 'swift';
+     android: 'kotlin';
+@@ -473,6 +473,16 @@ export interface TrackPlayer extends HybridObject<{
+      * tracks. `mediaId` matches the `BrowseItem.id` the consumer chose.
+      */
+     onPlayFromIdRequest(callback: (mediaId: string) => Promise<TrackItem[]>): () => void;
++    /**
++     * **Android-only.** Resolves the queue to resume when a play request
++     * finds nothing loaded: a media-button press (headset, Bluetooth,
++     * One UI "Play last song") that cold-starts the app, or a controller
++     * play on an empty session. Return the saved queue; empty `tracks`
++     * means there is nothing to resume. The lib loads the result and
++     * Media3 starts playback; the handler must not call `setQueue` or
++     * `play` itself. Never invoked on iOS.
++     */
++    onPlaybackResumptionRequest(callback: () => Promise<PlaybackResumption>): () => void;
+     /**
+      * **iOS-only.** Seed Siri's NLU with the consumer's catalog so voice
+      * queries like "Play Pearl Jam" resolve to the right strings. Maps
+diff --git a/node_modules/react-native-queue-player/lib/typescript/index.d.ts b/node_modules/react-native-queue-player/lib/typescript/index.d.ts
+index d831ac0..100026f 100644
+--- a/node_modules/react-native-queue-player/lib/typescript/index.d.ts
++++ b/node_modules/react-native-queue-player/lib/typescript/index.d.ts
+@@ -2,7 +2,7 @@ export type { TrackPlayer } from './TrackPlayer.nitro';
+ export type { Equalizer } from './Equalizer.nitro';
+ export type { Visualizer } from './Visualizer.nitro';
+ export type { CastManager } from './CastManager.nitro';
+-export type { TrackItem, PlayerConfig, AudioContentType, AudioCategoryOptions, VoiceVocabulary, PlayerState, BufferState, PlaybackMode, PlaybackModeKind, RepeatMode, SkipToPreviousBehavior, RemoteSkipMode, RemoteControlOptions, StateChangeReason, TrackChangeReason, QueueChangeReason, QueueChangeDelta, TrackSource, PlayerProgress, PlaybackError, PlaybackErrorCode, ShuffleResult, SkipCapability, SleepTimerState, NowPlayingFormat, NowPlayingFormatIosExtras, NowPlayingFormatAndroidExtras, AudioCodec, AudioContainer, LookaheadCacheConfig, EvictionPolicy, CacheStatus, MediaSearchRequest, MediaSearchType, MediaSearchOrigin, MediaSearchReference, MediaSearchRepeatMode, MediaSearchReleaseDateRange, MediaSearchQueueLocation, BrowseItem, BrowseSection, BrowseSnapshot, ServiceReadyReason, EqualizerBand, EqualizerPreset, ReplayGainMode, PitchCorrectionMode, VisualizerConfig, VisualizerFftSize, VisualizerFrame, VisualizerErrorReason, CastProtocol, CastStreamingModel, CastDeviceKind, CastSessionEndReason, CastLocalNetworkPermission, CastReceiverCapabilities, CastReceiver, CastRoute, CastDiscoveryState, CastSessionDiedEvent, CastLocalNetworkPermissionEvent, CastConnectOptions, CastConfigureOptions, AudioRouteKind, AudioRoute, } from './types';
++export type { TrackItem, PlayerConfig, AudioContentType, AudioCategoryOptions, VoiceVocabulary, PlayerState, BufferState, PlaybackMode, PlaybackModeKind, RepeatMode, SkipToPreviousBehavior, RemoteSkipMode, RemoteControlOptions, StateChangeReason, TrackChangeReason, QueueChangeReason, QueueChangeDelta, TrackSource, PlayerProgress, PlaybackError, PlaybackErrorCode, ShuffleResult, SkipCapability, SleepTimerState, NowPlayingFormat, NowPlayingFormatIosExtras, NowPlayingFormatAndroidExtras, AudioCodec, AudioContainer, LookaheadCacheConfig, EvictionPolicy, CacheStatus, MediaSearchRequest, MediaSearchType, MediaSearchOrigin, MediaSearchReference, MediaSearchRepeatMode, MediaSearchReleaseDateRange, MediaSearchQueueLocation, PlaybackResumption, BrowseItem, BrowseSection, BrowseSnapshot, ServiceReadyReason, EqualizerBand, EqualizerPreset, ReplayGainMode, PitchCorrectionMode, VisualizerConfig, VisualizerFftSize, VisualizerFrame, VisualizerErrorReason, CastProtocol, CastStreamingModel, CastDeviceKind, CastSessionEndReason, CastLocalNetworkPermission, CastReceiverCapabilities, CastReceiver, CastRoute, CastDiscoveryState, CastSessionDiedEvent, CastLocalNetworkPermissionEvent, CastConnectOptions, CastConfigureOptions, AudioRouteKind, AudioRoute, } from './types';
+ export { getCastManager, getEqualizer, getTrackPlayer, getVisualizer } from './clients';
+ export { registerPlaybackService, unregisterPlaybackService, } from './playbackService';
+ export type { PlaybackServiceHandler, PlaybackServiceFactory, } from './playbackService';
+diff --git a/node_modules/react-native-queue-player/lib/typescript/playbackService.d.ts b/node_modules/react-native-queue-player/lib/typescript/playbackService.d.ts
+index 1f861e1..2c95ecc 100644
+--- a/node_modules/react-native-queue-player/lib/typescript/playbackService.d.ts
++++ b/node_modules/react-native-queue-player/lib/typescript/playbackService.d.ts
+@@ -1,4 +1,4 @@
+-import type { BrowseItem, MediaSearchRequest, ServiceReadyReason, TrackItem } from './types';
++import type { BrowseItem, MediaSearchRequest, PlaybackResumption, ServiceReadyReason, TrackItem } from './types';
+ /**
+  * Handler the consumer registers to service automotive (CarPlay /
+  * Android Auto) and voice-assistant requests.
+@@ -79,6 +79,14 @@ export interface PlaybackServiceHandler {
+      * tracks. `mediaId` matches a `BrowseItem.id` the consumer chose.
+      */
+     onPlayFromIdRequest?: (mediaId: string) => Promise<TrackItem[]>;
++    /**
++     * **Android-only.** Resolve the queue to resume when a play request
++     * finds nothing loaded, e.g. a media-button press that cold-starts
++     * the app. Return the saved queue; empty `tracks` means there is
++     * nothing to resume. The lib loads the result and starts playback;
++     * do not call `setQueue` or `play` from the handler.
++     */
++    onPlaybackResumptionRequest?: () => Promise<PlaybackResumption>;
+     /**
+      * Fired when the FIRST automotive controller connects this session
+      * (CarPlay scene attach, Android Auto MediaController bind, etc).
+diff --git a/node_modules/react-native-queue-player/lib/typescript/types.d.ts b/node_modules/react-native-queue-player/lib/typescript/types.d.ts
+index 1ce53c9..39ea0dd 100644
+--- a/node_modules/react-native-queue-player/lib/typescript/types.d.ts
++++ b/node_modules/react-native-queue-player/lib/typescript/types.d.ts
+@@ -1101,6 +1101,16 @@ export interface BrowseItem {
+      */
+     hasChildren?: boolean;
+ }
++/**
++ * The queue to resume, returned from `onPlaybackResumptionRequest`.
++ * `startIndex` is the track to start on; `startPositionSec` is the
++ * offset into that track. Empty `tracks` means nothing to resume.
++ */
++export interface PlaybackResumption {
++    tracks: TrackItem[];
++    startIndex: number;
++    startPositionSec: number;
++}
+ /**
+  * Reason code for `onServiceReady` — distinguishes the very first
+  * service-bind in a JS-process lifetime (`first-bind`) from a later
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp
+new file mode 100644
+index 0000000..4c56af8
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp
+@@ -0,0 +1,131 @@
++///
++/// JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++#pragma once
++
++#include <fbjni/fbjni.h>
++#include <functional>
++
++#include "PlaybackResumption.hpp"
++#include <NitroModules/Promise.hpp>
++#include <functional>
++#include <NitroModules/JNICallable.hpp>
++#include <NitroModules/JPromise.hpp>
++#include "JPlaybackResumption.hpp"
++#include "TrackItem.hpp"
++#include <vector>
++#include "JTrackItem.hpp"
++#include <string>
++#include <optional>
++#include <unordered_map>
++
++namespace margelo::nitro::queueplayer {
++
++  using namespace facebook;
++
++  /**
++   * Represents the Java/Kotlin callback `() -> Promise<Promise<PlaybackResumption>>`.
++   * This can be passed around between C++ and Java/Kotlin.
++   */
++  struct JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____: public jni::JavaClass<JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____> {
++  public:
++    static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/queueplayer/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____;";
++
++  public:
++    /**
++     * Invokes the function this `JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____` instance holds through JNI.
++     */
++    std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> invoke() const {
++      static const auto method = javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>()>("invoke");
++      auto __result = method(self());
++      return [&]() {
++        auto __promise = Promise<std::shared_ptr<Promise<PlaybackResumption>>>::create();
++        __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& __boxedResult) {
++          auto __result = jni::static_ref_cast<JPromise::javaobject>(__boxedResult);
++          __promise->resolve([&]() {
++            auto __promise = Promise<PlaybackResumption>::create();
++            __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& __boxedResult) {
++              auto __result = jni::static_ref_cast<JPlaybackResumption>(__boxedResult);
++              __promise->resolve(__result->toCpp());
++            });
++            __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++              jni::JniException __jniError(__throwable);
++              __promise->reject(std::make_exception_ptr(__jniError));
++            });
++            return __promise;
++          }());
++        });
++        __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++          jni::JniException __jniError(__throwable);
++          __promise->reject(std::make_exception_ptr(__jniError));
++        });
++        return __promise;
++      }();
++    }
++  };
++
++  /**
++   * An implementation of Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ that is backed by a C++ implementation (using `std::function<...>`)
++   */
++  class JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx final: public jni::HybridClass<JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx, JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____> {
++  public:
++    static jni::local_ref<JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____::javaobject> fromCpp(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& func) {
++      return JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx::newObjectCxxArgs(func);
++    }
++
++  public:
++    /**
++     * Invokes the C++ `std::function<...>` this `JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx` instance holds.
++     */
++    jni::local_ref<JPromise::javaobject> invoke_cxx() {
++      std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> __result = _func();
++      return [&]() {
++        jni::local_ref<JPromise::javaobject> __localPromise = JPromise::create();
++        jni::global_ref<JPromise::javaobject> __promise = jni::make_global(__localPromise);
++        __result->addOnResolvedListener([=](const std::shared_ptr<Promise<PlaybackResumption>>& __result) {
++          __promise->cthis()->resolve([&]() {
++            jni::local_ref<JPromise::javaobject> __localPromise = JPromise::create();
++            jni::global_ref<JPromise::javaobject> __promise = jni::make_global(__localPromise);
++            __result->addOnResolvedListener([=](const PlaybackResumption& __result) {
++              __promise->cthis()->resolve(JPlaybackResumption::fromCpp(__result));
++            });
++            __result->addOnRejectedListener([=](const std::exception_ptr& __error) {
++              auto __jniError = jni::getJavaExceptionForCppException(__error);
++              __promise->cthis()->reject(__jniError);
++            });
++            return __localPromise;
++          }());
++        });
++        __result->addOnRejectedListener([=](const std::exception_ptr& __error) {
++          auto __jniError = jni::getJavaExceptionForCppException(__error);
++          __promise->cthis()->reject(__jniError);
++        });
++        return __localPromise;
++      }();
++    }
++
++  public:
++    [[nodiscard]]
++    inline const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& getFunction() const {
++      return _func;
++    }
++
++  public:
++    static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/queueplayer/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx;";
++    static void registerNatives() {
++      registerHybrid({makeNativeMethod("invoke_cxx", JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx::invoke_cxx)});
++    }
++
++  private:
++    explicit JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& func): _func(func) { }
++
++  private:
++    friend HybridBase;
++    std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()> _func;
++  };
++
++} // namespace margelo::nitro::queueplayer
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
+index 3f2e94f..af0a83b 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
+@@ -93,6 +93,8 @@ namespace margelo::nitro::queueplayer { enum class MediaSearchRepeatMode; }
+ namespace margelo::nitro::queueplayer { struct MediaSearchReleaseDateRange; }
+ // Forward declaration of `MediaSearchQueueLocation` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { enum class MediaSearchQueueLocation; }
++// Forward declaration of `PlaybackResumption` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct PlaybackResumption; }
+ // Forward declaration of `VoiceVocabulary` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct VoiceVocabulary; }
+ // Forward declaration of `ServiceReadyReason` to properly resolve imports.
+@@ -215,6 +217,9 @@ namespace margelo::nitro::queueplayer { struct LookaheadCacheConfig; }
+ #include "MediaSearchQueueLocation.hpp"
+ #include "JMediaSearchQueueLocation.hpp"
+ #include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______std__string.hpp"
++#include "PlaybackResumption.hpp"
++#include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp"
++#include "JPlaybackResumption.hpp"
+ #include "VoiceVocabulary.hpp"
+ #include "JVoiceVocabulary.hpp"
+ #include "ServiceReadyReason.hpp"
+@@ -956,6 +961,19 @@ namespace margelo::nitro::queueplayer {
+       }
+     }();
+   }
++  std::function<void()> JHybridTrackPlayerSpec::onPlaybackResumptionRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& callback) {
++    static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JFunc_void::javaobject>(jni::alias_ref<JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____::javaobject> /* callback */)>("onPlaybackResumptionRequest_cxx");
++    auto __result = method(_javaPart, JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx::fromCpp(callback));
++    return [&]() -> std::function<void()> {
++      if (__result->isInstanceOf(JFunc_void_cxx::javaClassStatic())) [[likely]] {
++        auto downcast = jni::static_ref_cast<JFunc_void_cxx::javaobject>(__result);
++        return downcast->cthis()->getFunction();
++      } else {
++        auto __resultRef = jni::make_global(__result);
++        return JNICallable<JFunc_void, void()>(std::move(__resultRef));
++      }
++    }();
++  }
+   void JHybridTrackPlayerSpec::donateVoiceVocabulary(const VoiceVocabulary& vocabulary) {
+     static const auto method = _javaPart->javaClassStatic()->getMethod<void(jni::alias_ref<JVoiceVocabulary> /* vocabulary */)>("donateVoiceVocabulary");
+     method(_javaPart, JVoiceVocabulary::fromCpp(vocabulary));
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
+index cd782d6..ae946d5 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
+@@ -111,6 +111,7 @@ namespace margelo::nitro::queueplayer {
+     std::function<void()> onSearchRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<BrowseItem>>>>>(const std::string& /* query */)>& callback) override;
+     std::function<void()> onPlayFromSearchRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<TrackItem>>>>>(const MediaSearchRequest& /* request */)>& callback) override;
+     std::function<void()> onPlayFromIdRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<TrackItem>>>>>(const std::string& /* mediaId */)>& callback) override;
++    std::function<void()> onPlaybackResumptionRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& callback) override;
+     void donateVoiceVocabulary(const VoiceVocabulary& vocabulary) override;
+     std::function<void()> onCarConnect(const std::function<void()>& callback) override;
+     std::function<void()> onCarDisconnect(const std::function<void()>& callback) override;
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JPlaybackResumption.hpp b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JPlaybackResumption.hpp
+new file mode 100644
+index 0000000..e8626d9
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/c++/JPlaybackResumption.hpp
+@@ -0,0 +1,88 @@
++///
++/// JPlaybackResumption.hpp
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++#pragma once
++
++#include <fbjni/fbjni.h>
++#include "PlaybackResumption.hpp"
++
++#include "JTrackItem.hpp"
++#include "TrackItem.hpp"
++#include <optional>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace margelo::nitro::queueplayer {
++
++  using namespace facebook;
++
++  /**
++   * The C++ JNI bridge between the C++ struct "PlaybackResumption" and the Kotlin data class "PlaybackResumption".
++   */
++  struct JPlaybackResumption final: public jni::JavaClass<JPlaybackResumption> {
++  public:
++    static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/queueplayer/PlaybackResumption;";
++
++  public:
++    /**
++     * Convert this Java/Kotlin-based struct to the C++ struct PlaybackResumption by copying all values to C++.
++     */
++    [[maybe_unused]]
++    [[nodiscard]]
++    PlaybackResumption toCpp() const {
++      static const auto clazz = javaClassStatic();
++      static const auto fieldTracks = clazz->getField<jni::JArrayClass<JTrackItem>>("tracks");
++      jni::local_ref<jni::JArrayClass<JTrackItem>> tracks = this->getFieldValue(fieldTracks);
++      static const auto fieldStartIndex = clazz->getField<double>("startIndex");
++      double startIndex = this->getFieldValue(fieldStartIndex);
++      static const auto fieldStartPositionSec = clazz->getField<double>("startPositionSec");
++      double startPositionSec = this->getFieldValue(fieldStartPositionSec);
++      return PlaybackResumption(
++        [&](auto&& __input) {
++          size_t __size = __input->size();
++          std::vector<TrackItem> __vector;
++          __vector.reserve(__size);
++          for (size_t __i = 0; __i < __size; __i++) {
++            auto __element = __input->getElement(__i);
++            __vector.push_back(__element->toCpp());
++          }
++          return __vector;
++        }(tracks),
++        startIndex,
++        startPositionSec
++      );
++    }
++
++  public:
++    /**
++     * Create a Java/Kotlin-based struct by copying all values from the given C++ struct to Java.
++     */
++    [[maybe_unused]]
++    static jni::local_ref<JPlaybackResumption::javaobject> fromCpp(const PlaybackResumption& value) {
++      using JSignature = JPlaybackResumption(jni::alias_ref<jni::JArrayClass<JTrackItem>>, double, double);
++      static const auto clazz = javaClassStatic();
++      static const auto create = clazz->getStaticMethod<JSignature>("fromCpp");
++      return create(
++        clazz,
++        [&](auto&& __input) {
++          size_t __size = __input.size();
++          jni::local_ref<jni::JArrayClass<JTrackItem>> __array = jni::JArrayClass<JTrackItem>::newArray(__size);
++          for (size_t __i = 0; __i < __size; __i++) {
++            const auto& __element = __input[__i];
++            auto __elementJni = JTrackItem::fromCpp(__element);
++            __array->setElement(__i, *__elementJni);
++          }
++          return __array;
++        }(value.tracks),
++        value.startIndex,
++        value.startPositionSec
++      );
++    }
++  };
++
++} // namespace margelo::nitro::queueplayer
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.kt b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.kt
+new file mode 100644
+index 0000000..a2ec001
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.kt
+@@ -0,0 +1,78 @@
++///
++/// Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.kt
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++package com.margelo.nitro.queueplayer
++
++import androidx.annotation.Keep
++import com.facebook.jni.HybridData
++import com.facebook.proguard.annotations.DoNotStrip
++import com.margelo.nitro.core.Promise
++
++/**
++ * Represents the JavaScript callback `() => std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>`.
++ * This can be either implemented in C++ (in which case it might be a callback coming from JS),
++ * or in Kotlin/Java (in which case it is a native callback).
++ */
++@DoNotStrip
++@Keep
++@Suppress("ClassName", "RedundantUnitReturnType")
++fun interface Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____: () -> Promise<Promise<PlaybackResumption>> {
++  /**
++   * Call the given JS callback.
++   * @throws Throwable if the JS function itself throws an error, or if the JS function/runtime has already been deleted.
++   */
++  @DoNotStrip
++  @Keep
++  override fun invoke(): Promise<Promise<PlaybackResumption>>
++}
++
++/**
++ * Represents the JavaScript callback `() => std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>`.
++ * This is implemented in C++, via a `std::function<...>`.
++ * The callback might be coming from JS.
++ */
++@DoNotStrip
++@Keep
++@Suppress(
++  "KotlinJniMissingFunction", "unused",
++  "RedundantSuppression", "RedundantUnitReturnType", "FunctionName",
++  "ConvertSecondaryConstructorToPrimary", "ClassName", "LocalVariableName",
++)
++class Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx: Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ {
++  @DoNotStrip
++  @Keep
++  private val mHybridData: HybridData
++
++  @DoNotStrip
++  @Keep
++  private constructor(hybridData: HybridData) {
++    mHybridData = hybridData
++  }
++
++  @DoNotStrip
++  @Keep
++  override fun invoke(): Promise<Promise<PlaybackResumption>>
++    = invoke_cxx()
++
++  private external fun invoke_cxx(): Promise<Promise<PlaybackResumption>>
++}
++
++/**
++ * Represents the JavaScript callback `() => std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>`.
++ * This is implemented in Java/Kotlin, via a `() -> Promise<Promise<PlaybackResumption>>`.
++ * The callback is always coming from native.
++ */
++@DoNotStrip
++@Keep
++@Suppress("ClassName", "RedundantUnitReturnType", "unused")
++class Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____java(private val function: () -> Promise<Promise<PlaybackResumption>>): Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ {
++  @DoNotStrip
++  @Keep
++  override fun invoke(): Promise<Promise<PlaybackResumption>> {
++    return this.function()
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/HybridTrackPlayerSpec.kt b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/HybridTrackPlayerSpec.kt
+index 8339446..c323489 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/HybridTrackPlayerSpec.kt
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/HybridTrackPlayerSpec.kt
+@@ -334,6 +334,15 @@ abstract class HybridTrackPlayerSpec: HybridObject() {
+     return Func_void_java(__result)
+   }
+   
++  abstract fun onPlaybackResumptionRequest(callback: () -> Promise<Promise<PlaybackResumption>>): () -> Unit
++  
++  @DoNotStrip
++  @Keep
++  private fun onPlaybackResumptionRequest_cxx(callback: Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____): Func_void {
++    val __result = onPlaybackResumptionRequest(callback)
++    return Func_void_java(__result)
++  }
++  
+   @DoNotStrip
+   @Keep
+   abstract fun donateVoiceVocabulary(vocabulary: VoiceVocabulary): Unit
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/PlaybackResumption.kt b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/PlaybackResumption.kt
+new file mode 100644
+index 0000000..56a2461
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/kotlin/com/margelo/nitro/queueplayer/PlaybackResumption.kt
+@@ -0,0 +1,61 @@
++///
++/// PlaybackResumption.kt
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++package com.margelo.nitro.queueplayer
++
++import androidx.annotation.Keep
++import com.facebook.proguard.annotations.DoNotStrip
++import java.util.Objects
++
++
++/**
++ * Represents the JavaScript object/struct "PlaybackResumption".
++ */
++@DoNotStrip
++@Keep
++data class PlaybackResumption(
++  @DoNotStrip
++  @Keep
++  val tracks: Array<TrackItem>,
++  @DoNotStrip
++  @Keep
++  val startIndex: Double,
++  @DoNotStrip
++  @Keep
++  val startPositionSec: Double
++) {
++  /* primary constructor */
++
++  override fun equals(other: Any?): Boolean {
++    if (this === other) return true
++    if (other !is PlaybackResumption) return false
++    return Objects.deepEquals(this.tracks, other.tracks)
++      && Objects.deepEquals(this.startIndex, other.startIndex)
++      && Objects.deepEquals(this.startPositionSec, other.startPositionSec)
++  }
++
++  override fun hashCode(): Int {
++    return arrayOf<Any?>(
++      tracks,
++      startIndex,
++      startPositionSec
++    ).contentDeepHashCode()
++  }
++
++  companion object {
++    /**
++     * Constructor called from C++
++     */
++    @DoNotStrip
++    @Keep
++    @Suppress("unused")
++    @JvmStatic
++    private fun fromCpp(tracks: Array<TrackItem>, startIndex: Double, startPositionSec: Double): PlaybackResumption {
++      return PlaybackResumption(tracks, startIndex, startPositionSec)
++    }
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/android/queueplayerOnLoad.cpp b/node_modules/react-native-queue-player/nitrogen/generated/android/queueplayerOnLoad.cpp
+index 6f53a0b..8396b0a 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/android/queueplayerOnLoad.cpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/android/queueplayerOnLoad.cpp
+@@ -39,6 +39,7 @@
+ #include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_BrowseItem______std__string.hpp"
+ #include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______MediaSearchRequest.hpp"
+ #include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______std__string.hpp"
++#include "JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.hpp"
+ #include "JFunc_void_ServiceReadyReason.hpp"
+ #include "JFunc_void_CacheStatus.hpp"
+ #include "JFunc_void_std__optional_std__variant_nitro__NullType__NowPlayingFormat__.hpp"
+@@ -117,6 +118,7 @@ void registerAllNatives() {
+   margelo::nitro::queueplayer::JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_BrowseItem______std__string_cxx::registerNatives();
+   margelo::nitro::queueplayer::JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______MediaSearchRequest_cxx::registerNatives();
+   margelo::nitro::queueplayer::JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______std__string_cxx::registerNatives();
++  margelo::nitro::queueplayer::JFunc_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____cxx::registerNatives();
+   margelo::nitro::queueplayer::JFunc_void_ServiceReadyReason_cxx::registerNatives();
+   margelo::nitro::queueplayer::JFunc_void_CacheStatus_cxx::registerNatives();
+   margelo::nitro::queueplayer::JFunc_void_std__optional_std__variant_nitro__NullType__NowPlayingFormat___cxx::registerNatives();
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.cpp b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.cpp
+index bda7492..9ee0ff1 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.cpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.cpp
+@@ -276,6 +276,31 @@ namespace margelo::nitro::queueplayer::bridge::swift {
+     };
+   }
+   
++  // pragma MARK: std::function<void(const PlaybackResumption& /* result */)>
++  Func_void_PlaybackResumption create_Func_void_PlaybackResumption(void* NON_NULL swiftClosureWrapper) noexcept {
++    auto swiftClosure = QueuePlayer::Func_void_PlaybackResumption::fromUnsafe(swiftClosureWrapper);
++    return [swiftClosure = std::move(swiftClosure)](const PlaybackResumption& result) mutable -> void {
++      swiftClosure.call(result);
++    };
++  }
++  
++  // pragma MARK: std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>
++  Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ create_Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(void* NON_NULL swiftClosureWrapper) noexcept {
++    auto swiftClosure = QueuePlayer::Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____::fromUnsafe(swiftClosureWrapper);
++    return [swiftClosure = std::move(swiftClosure)]() mutable -> std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> {
++      auto __result = swiftClosure.call();
++      return __result;
++    };
++  }
++  
++  // pragma MARK: std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>
++  Func_void_std__shared_ptr_Promise_PlaybackResumption__ create_Func_void_std__shared_ptr_Promise_PlaybackResumption__(void* NON_NULL swiftClosureWrapper) noexcept {
++    auto swiftClosure = QueuePlayer::Func_void_std__shared_ptr_Promise_PlaybackResumption__::fromUnsafe(swiftClosureWrapper);
++    return [swiftClosure = std::move(swiftClosure)](const std::shared_ptr<Promise<PlaybackResumption>>& result) mutable -> void {
++      swiftClosure.call(result);
++    };
++  }
++  
+   // pragma MARK: std::function<void(ServiceReadyReason /* reason */)>
+   Func_void_ServiceReadyReason create_Func_void_ServiceReadyReason(void* NON_NULL swiftClosureWrapper) noexcept {
+     auto swiftClosure = QueuePlayer::Func_void_ServiceReadyReason::fromUnsafe(swiftClosureWrapper);
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.hpp b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.hpp
+index 49a94f7..e12bdcb 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.hpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Bridge.hpp
+@@ -94,6 +94,8 @@ namespace margelo::nitro::queueplayer { enum class PlaybackErrorCode; }
+ namespace margelo::nitro::queueplayer { struct PlaybackError; }
+ // Forward declaration of `PlaybackMode` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct PlaybackMode; }
++// Forward declaration of `PlaybackResumption` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct PlaybackResumption; }
+ // Forward declaration of `PlayerProgress` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct PlayerProgress; }
+ // Forward declaration of `PlayerState` to properly resolve imports.
+@@ -184,6 +186,7 @@ namespace QueuePlayer { class HybridVisualizerSpec_cxx; }
+ #include "PlaybackError.hpp"
+ #include "PlaybackErrorCode.hpp"
+ #include "PlaybackMode.hpp"
++#include "PlaybackResumption.hpp"
+ #include "PlayerProgress.hpp"
+ #include "PlayerState.hpp"
+ #include "QueueChangeDelta.hpp"
+@@ -1426,6 +1429,97 @@ namespace margelo::nitro::queueplayer::bridge::swift {
+     return Func_std__shared_ptr_Promise_std__shared_ptr_Promise_std__vector_TrackItem______std__string_Wrapper(std::move(value));
+   }
+   
++  // pragma MARK: std::shared_ptr<Promise<PlaybackResumption>>
++  /**
++   * Specialized version of `std::shared_ptr<Promise<PlaybackResumption>>`.
++   */
++  using std__shared_ptr_Promise_PlaybackResumption__ = std::shared_ptr<Promise<PlaybackResumption>>;
++  inline std::shared_ptr<Promise<PlaybackResumption>> create_std__shared_ptr_Promise_PlaybackResumption__() noexcept {
++    return Promise<PlaybackResumption>::create();
++  }
++  inline PromiseHolder<PlaybackResumption> wrap_std__shared_ptr_Promise_PlaybackResumption__(std::shared_ptr<Promise<PlaybackResumption>> promise) noexcept {
++    return PromiseHolder<PlaybackResumption>(std::move(promise));
++  }
++  
++  // pragma MARK: std::function<void(const PlaybackResumption& /* result */)>
++  /**
++   * Specialized version of `std::function<void(const PlaybackResumption&)>`.
++   */
++  using Func_void_PlaybackResumption = std::function<void(const PlaybackResumption& /* result */)>;
++  /**
++   * Wrapper class for a `std::function<void(const PlaybackResumption& / * result * /)>`, this can be used from Swift.
++   */
++  class Func_void_PlaybackResumption_Wrapper final {
++  public:
++    explicit Func_void_PlaybackResumption_Wrapper(std::function<void(const PlaybackResumption& /* result */)>&& func): _function(std::make_unique<std::function<void(const PlaybackResumption& /* result */)>>(std::move(func))) {}
++    inline void call(PlaybackResumption result) const noexcept {
++      _function->operator()(result);
++    }
++  private:
++    std::unique_ptr<std::function<void(const PlaybackResumption& /* result */)>> _function;
++  } SWIFT_NONCOPYABLE;
++  Func_void_PlaybackResumption create_Func_void_PlaybackResumption(void* NON_NULL swiftClosureWrapper) noexcept;
++  inline Func_void_PlaybackResumption_Wrapper wrap_Func_void_PlaybackResumption(Func_void_PlaybackResumption value) noexcept {
++    return Func_void_PlaybackResumption_Wrapper(std::move(value));
++  }
++  
++  // pragma MARK: std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>
++  /**
++   * Specialized version of `std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>`.
++   */
++  using Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ = std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>;
++  /**
++   * Wrapper class for a `std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>`, this can be used from Swift.
++   */
++  class Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____Wrapper final {
++  public:
++    explicit Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____Wrapper(std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>&& func): _function(std::make_unique<std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>>(std::move(func))) {}
++    inline std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> call() const noexcept {
++      auto __result = _function->operator()();
++      return __result;
++    }
++  private:
++    std::unique_ptr<std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>> _function;
++  } SWIFT_NONCOPYABLE;
++  Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ create_Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(void* NON_NULL swiftClosureWrapper) noexcept;
++  inline Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____Wrapper wrap_Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ value) noexcept {
++    return Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption_____Wrapper(std::move(value));
++  }
++  
++  // pragma MARK: std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>
++  /**
++   * Specialized version of `std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>`.
++   */
++  using std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ = std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>;
++  inline std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> create_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____() noexcept {
++    return Promise<std::shared_ptr<Promise<PlaybackResumption>>>::create();
++  }
++  inline PromiseHolder<std::shared_ptr<Promise<PlaybackResumption>>> wrap_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>> promise) noexcept {
++    return PromiseHolder<std::shared_ptr<Promise<PlaybackResumption>>>(std::move(promise));
++  }
++  
++  // pragma MARK: std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>
++  /**
++   * Specialized version of `std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>&)>`.
++   */
++  using Func_void_std__shared_ptr_Promise_PlaybackResumption__ = std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>;
++  /**
++   * Wrapper class for a `std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& / * result * /)>`, this can be used from Swift.
++   */
++  class Func_void_std__shared_ptr_Promise_PlaybackResumption___Wrapper final {
++  public:
++    explicit Func_void_std__shared_ptr_Promise_PlaybackResumption___Wrapper(std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>&& func): _function(std::make_unique<std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>>(std::move(func))) {}
++    inline void call(std::shared_ptr<Promise<PlaybackResumption>> result) const noexcept {
++      _function->operator()(result);
++    }
++  private:
++    std::unique_ptr<std::function<void(const std::shared_ptr<Promise<PlaybackResumption>>& /* result */)>> _function;
++  } SWIFT_NONCOPYABLE;
++  Func_void_std__shared_ptr_Promise_PlaybackResumption__ create_Func_void_std__shared_ptr_Promise_PlaybackResumption__(void* NON_NULL swiftClosureWrapper) noexcept;
++  inline Func_void_std__shared_ptr_Promise_PlaybackResumption___Wrapper wrap_Func_void_std__shared_ptr_Promise_PlaybackResumption__(Func_void_std__shared_ptr_Promise_PlaybackResumption__ value) noexcept {
++    return Func_void_std__shared_ptr_Promise_PlaybackResumption___Wrapper(std::move(value));
++  }
++  
+   // pragma MARK: std::vector<std::string>
+   /**
+    * Specialized version of `std::vector<std::string>`.
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Umbrella.hpp b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Umbrella.hpp
+index 095d5f8..abbb2e4 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Umbrella.hpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/QueuePlayer-Swift-Cxx-Umbrella.hpp
+@@ -102,6 +102,8 @@ namespace margelo::nitro::queueplayer { struct PlaybackError; }
+ namespace margelo::nitro::queueplayer { enum class PlaybackModeKind; }
+ // Forward declaration of `PlaybackMode` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct PlaybackMode; }
++// Forward declaration of `PlaybackResumption` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct PlaybackResumption; }
+ // Forward declaration of `PlayerConfig` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct PlayerConfig; }
+ // Forward declaration of `PlayerProgress` to properly resolve imports.
+@@ -197,6 +199,7 @@ namespace margelo::nitro::queueplayer { struct VoiceVocabulary; }
+ #include "PlaybackErrorCode.hpp"
+ #include "PlaybackMode.hpp"
+ #include "PlaybackModeKind.hpp"
++#include "PlaybackResumption.hpp"
+ #include "PlayerConfig.hpp"
+ #include "PlayerProgress.hpp"
+ #include "PlayerState.hpp"
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp b/node_modules/react-native-queue-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
+index 39f1174..7f216c4 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
+@@ -84,6 +84,8 @@ namespace margelo::nitro::queueplayer { enum class MediaSearchRepeatMode; }
+ namespace margelo::nitro::queueplayer { struct MediaSearchReleaseDateRange; }
+ // Forward declaration of `MediaSearchQueueLocation` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { enum class MediaSearchQueueLocation; }
++// Forward declaration of `PlaybackResumption` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct PlaybackResumption; }
+ // Forward declaration of `VoiceVocabulary` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct VoiceVocabulary; }
+ // Forward declaration of `ServiceReadyReason` to properly resolve imports.
+@@ -147,6 +149,7 @@ namespace margelo::nitro::queueplayer { struct NowPlayingFormatAndroidExtras; }
+ #include "MediaSearchRepeatMode.hpp"
+ #include "MediaSearchReleaseDateRange.hpp"
+ #include "MediaSearchQueueLocation.hpp"
++#include "PlaybackResumption.hpp"
+ #include "VoiceVocabulary.hpp"
+ #include "ServiceReadyReason.hpp"
+ #include "LookaheadCacheConfig.hpp"
+@@ -664,6 +667,14 @@ namespace margelo::nitro::queueplayer {
+       auto __value = std::move(__result.value());
+       return __value;
+     }
++    inline std::function<void()> onPlaybackResumptionRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& callback) override {
++      auto __result = _swiftPart.onPlaybackResumptionRequest(callback);
++      if (__result.hasError()) [[unlikely]] {
++        std::rethrow_exception(__result.error());
++      }
++      auto __value = std::move(__result.value());
++      return __value;
++    }
+     inline void donateVoiceVocabulary(const VoiceVocabulary& vocabulary) override {
+       auto __result = _swiftPart.donateVoiceVocabulary(std::forward<decltype(vocabulary)>(vocabulary));
+       if (__result.hasError()) [[unlikely]] {
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.swift
+new file mode 100644
+index 0000000..3512376
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.swift
+@@ -0,0 +1,61 @@
++///
++/// Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____.swift
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++import NitroModules
++
++/**
++ * Wraps a Swift `() -> Promise<Promise<PlaybackResumption>>` as a class.
++ * This class can be used from C++, e.g. to wrap the Swift closure as a `std::function`.
++ */
++public final class Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ {
++  public typealias bridge = margelo.nitro.queueplayer.bridge.swift
++
++  private let closure: () -> Promise<Promise<PlaybackResumption>>
++
++  public init(_ closure: @escaping () -> Promise<Promise<PlaybackResumption>>) {
++    self.closure = closure
++  }
++
++  @inline(__always)
++  public func call() -> bridge.std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ {
++    let __result: Promise<Promise<PlaybackResumption>> = self.closure()
++    return { () -> bridge.std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ in
++      let __promise = bridge.create_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____()
++      let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(__promise)
++      __result
++        .then({ __result in __promiseHolder.resolve({ () -> bridge.std__shared_ptr_Promise_PlaybackResumption__ in
++            let __promise = bridge.create_std__shared_ptr_Promise_PlaybackResumption__()
++            let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_PlaybackResumption__(__promise)
++            __result
++              .then({ __result in __promiseHolder.resolve(__result) })
++              .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++            return __promise
++          }()) })
++        .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++      return __promise
++    }()
++  }
++
++  /**
++   * Casts this instance to a retained unsafe raw pointer.
++   * This acquires one additional strong reference on the object!
++   */
++  @inline(__always)
++  public func toUnsafe() -> UnsafeMutableRawPointer {
++    return Unmanaged.passRetained(self).toOpaque()
++  }
++
++  /**
++   * Casts an unsafe pointer to a `Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____`.
++   * The pointer has to be a retained opaque `Unmanaged<Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____>`.
++   * This removes one strong reference from the object!
++   */
++  @inline(__always)
++  public static func fromUnsafe(_ pointer: UnsafeMutableRawPointer) -> Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____ {
++    return Unmanaged<Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____>.fromOpaque(pointer).takeRetainedValue()
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_PlaybackResumption.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_PlaybackResumption.swift
+new file mode 100644
+index 0000000..a6e7afb
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_PlaybackResumption.swift
+@@ -0,0 +1,46 @@
++///
++/// Func_void_PlaybackResumption.swift
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++import NitroModules
++
++/**
++ * Wraps a Swift `(_ value: PlaybackResumption) -> Void` as a class.
++ * This class can be used from C++, e.g. to wrap the Swift closure as a `std::function`.
++ */
++public final class Func_void_PlaybackResumption {
++  public typealias bridge = margelo.nitro.queueplayer.bridge.swift
++
++  private let closure: (_ value: PlaybackResumption) -> Void
++
++  public init(_ closure: @escaping (_ value: PlaybackResumption) -> Void) {
++    self.closure = closure
++  }
++
++  @inline(__always)
++  public func call(value: PlaybackResumption) -> Void {
++    self.closure(value)
++  }
++
++  /**
++   * Casts this instance to a retained unsafe raw pointer.
++   * This acquires one additional strong reference on the object!
++   */
++  @inline(__always)
++  public func toUnsafe() -> UnsafeMutableRawPointer {
++    return Unmanaged.passRetained(self).toOpaque()
++  }
++
++  /**
++   * Casts an unsafe pointer to a `Func_void_PlaybackResumption`.
++   * The pointer has to be a retained opaque `Unmanaged<Func_void_PlaybackResumption>`.
++   * This removes one strong reference from the object!
++   */
++  @inline(__always)
++  public static func fromUnsafe(_ pointer: UnsafeMutableRawPointer) -> Func_void_PlaybackResumption {
++    return Unmanaged<Func_void_PlaybackResumption>.fromOpaque(pointer).takeRetainedValue()
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_std__shared_ptr_Promise_PlaybackResumption__.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_std__shared_ptr_Promise_PlaybackResumption__.swift
+new file mode 100644
+index 0000000..4b96d04
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/Func_void_std__shared_ptr_Promise_PlaybackResumption__.swift
+@@ -0,0 +1,66 @@
++///
++/// Func_void_std__shared_ptr_Promise_PlaybackResumption__.swift
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++import NitroModules
++
++/**
++ * Wraps a Swift `(_ value: Promise<PlaybackResumption>) -> Void` as a class.
++ * This class can be used from C++, e.g. to wrap the Swift closure as a `std::function`.
++ */
++public final class Func_void_std__shared_ptr_Promise_PlaybackResumption__ {
++  public typealias bridge = margelo.nitro.queueplayer.bridge.swift
++
++  private let closure: (_ value: Promise<PlaybackResumption>) -> Void
++
++  public init(_ closure: @escaping (_ value: Promise<PlaybackResumption>) -> Void) {
++    self.closure = closure
++  }
++
++  @inline(__always)
++  public func call(value: bridge.std__shared_ptr_Promise_PlaybackResumption__) -> Void {
++    self.closure({ () -> Promise<PlaybackResumption> in
++      let __promise = Promise<PlaybackResumption>()
++      let __resolver = { (__result: PlaybackResumption) in
++        __promise.resolve(withResult: __result)
++      }
++      let __rejecter = { (__error: Error) in
++        __promise.reject(withError: __error)
++      }
++      let __resolverCpp = { () -> bridge.Func_void_PlaybackResumption in
++        let __closureWrapper = Func_void_PlaybackResumption(__resolver)
++        return bridge.create_Func_void_PlaybackResumption(__closureWrapper.toUnsafe())
++      }()
++      let __rejecterCpp = { () -> bridge.Func_void_std__exception_ptr in
++        let __closureWrapper = Func_void_std__exception_ptr(__rejecter)
++        return bridge.create_Func_void_std__exception_ptr(__closureWrapper.toUnsafe())
++      }()
++      let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_PlaybackResumption__(value)
++      __promiseHolder.addOnResolvedListener(__resolverCpp)
++      __promiseHolder.addOnRejectedListener(__rejecterCpp)
++      return __promise
++    }())
++  }
++
++  /**
++   * Casts this instance to a retained unsafe raw pointer.
++   * This acquires one additional strong reference on the object!
++   */
++  @inline(__always)
++  public func toUnsafe() -> UnsafeMutableRawPointer {
++    return Unmanaged.passRetained(self).toOpaque()
++  }
++
++  /**
++   * Casts an unsafe pointer to a `Func_void_std__shared_ptr_Promise_PlaybackResumption__`.
++   * The pointer has to be a retained opaque `Unmanaged<Func_void_std__shared_ptr_Promise_PlaybackResumption__>`.
++   * This removes one strong reference from the object!
++   */
++  @inline(__always)
++  public static func fromUnsafe(_ pointer: UnsafeMutableRawPointer) -> Func_void_std__shared_ptr_Promise_PlaybackResumption__ {
++    return Unmanaged<Func_void_std__shared_ptr_Promise_PlaybackResumption__>.fromOpaque(pointer).takeRetainedValue()
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
+index fc3509f..03182cb 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
+@@ -70,6 +70,7 @@ public protocol HybridTrackPlayerSpec_protocol: HybridObject {
+   func onSearchRequest(callback: @escaping (_ query: String) -> Promise<Promise<[BrowseItem]>>) throws -> () -> Void
+   func onPlayFromSearchRequest(callback: @escaping (_ request: MediaSearchRequest) -> Promise<Promise<[TrackItem]>>) throws -> () -> Void
+   func onPlayFromIdRequest(callback: @escaping (_ mediaId: String) -> Promise<Promise<[TrackItem]>>) throws -> () -> Void
++  func onPlaybackResumptionRequest(callback: @escaping () -> Promise<Promise<PlaybackResumption>>) throws -> () -> Void
+   func donateVoiceVocabulary(vocabulary: VoiceVocabulary) throws -> Void
+   func onCarConnect(callback: @escaping () -> Void) throws -> () -> Void
+   func onCarDisconnect(callback: @escaping () -> Void) throws -> () -> Void
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
+index 622cb4a..34e5a03 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
+@@ -1231,6 +1231,47 @@ open class HybridTrackPlayerSpec_cxx {
+     }
+   }
+   
++  @inline(__always)
++  public final func onPlaybackResumptionRequest(callback: bridge.Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____) -> bridge.Result_std__function_void____ {
++    do {
++      let __result = try self.__implementation.onPlaybackResumptionRequest(callback: { () -> () -> Promise<Promise<PlaybackResumption>> in
++        let __wrappedFunction = bridge.wrap_Func_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(callback)
++        return { () -> Promise<Promise<PlaybackResumption>> in
++          let __result = __wrappedFunction.call()
++          return { () -> Promise<Promise<PlaybackResumption>> in
++            let __promise = Promise<Promise<PlaybackResumption>>()
++            let __resolver = { (__result: Promise<PlaybackResumption>) in
++              __promise.resolve(withResult: __result)
++            }
++            let __rejecter = { (__error: Error) in
++              __promise.reject(withError: __error)
++            }
++            let __resolverCpp = { () -> bridge.Func_void_std__shared_ptr_Promise_PlaybackResumption__ in
++              let __closureWrapper = Func_void_std__shared_ptr_Promise_PlaybackResumption__(__resolver)
++              return bridge.create_Func_void_std__shared_ptr_Promise_PlaybackResumption__(__closureWrapper.toUnsafe())
++            }()
++            let __rejecterCpp = { () -> bridge.Func_void_std__exception_ptr in
++              let __closureWrapper = Func_void_std__exception_ptr(__rejecter)
++              return bridge.create_Func_void_std__exception_ptr(__closureWrapper.toUnsafe())
++            }()
++            let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_std__shared_ptr_Promise_PlaybackResumption____(__result)
++            __promiseHolder.addOnResolvedListener(__resolverCpp)
++            __promiseHolder.addOnRejectedListener(__rejecterCpp)
++            return __promise
++          }()
++        }
++      }())
++      let __resultCpp = { () -> bridge.Func_void in
++        let __closureWrapper = Func_void(__result)
++        return bridge.create_Func_void(__closureWrapper.toUnsafe())
++      }()
++      return bridge.create_Result_std__function_void____(__resultCpp)
++    } catch (let __error) {
++      let __exceptionPtr = __error.toCpp()
++      return bridge.create_Result_std__function_void____(__exceptionPtr)
++    }
++  }
++  
+   @inline(__always)
+   public final func donateVoiceVocabulary(vocabulary: VoiceVocabulary) -> bridge.Result_void_ {
+     do {
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/PlaybackResumption.swift b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/PlaybackResumption.swift
+new file mode 100644
+index 0000000..be687f0
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/ios/swift/PlaybackResumption.swift
+@@ -0,0 +1,45 @@
++///
++/// PlaybackResumption.swift
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++import NitroModules
++
++/**
++ * Represents an instance of `PlaybackResumption`, backed by a C++ struct.
++ */
++public typealias PlaybackResumption = margelo.nitro.queueplayer.PlaybackResumption
++
++public extension PlaybackResumption {
++  private typealias bridge = margelo.nitro.queueplayer.bridge.swift
++
++  /**
++   * Create a new instance of `PlaybackResumption`.
++   */
++  init(tracks: [TrackItem], startIndex: Double, startPositionSec: Double) {
++    self.init({ () -> bridge.std__vector_TrackItem_ in
++      var __vector = bridge.create_std__vector_TrackItem_(tracks.count)
++      for __item in tracks {
++        __vector.push_back(__item)
++      }
++      return __vector
++    }(), startIndex, startPositionSec)
++  }
++
++  @inline(__always)
++  var tracks: [TrackItem] {
++    return self.__tracks.map({ __item in __item })
++  }
++  
++  @inline(__always)
++  var startIndex: Double {
++    return self.__startIndex
++  }
++  
++  @inline(__always)
++  var startPositionSec: Double {
++    return self.__startPositionSec
++  }
++}
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
+index 02e2484..40ae650 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
+@@ -71,6 +71,7 @@ namespace margelo::nitro::queueplayer {
+       prototype.registerHybridMethod("onSearchRequest", &HybridTrackPlayerSpec::onSearchRequest);
+       prototype.registerHybridMethod("onPlayFromSearchRequest", &HybridTrackPlayerSpec::onPlayFromSearchRequest);
+       prototype.registerHybridMethod("onPlayFromIdRequest", &HybridTrackPlayerSpec::onPlayFromIdRequest);
++      prototype.registerHybridMethod("onPlaybackResumptionRequest", &HybridTrackPlayerSpec::onPlaybackResumptionRequest);
+       prototype.registerHybridMethod("donateVoiceVocabulary", &HybridTrackPlayerSpec::donateVoiceVocabulary);
+       prototype.registerHybridMethod("onCarConnect", &HybridTrackPlayerSpec::onCarConnect);
+       prototype.registerHybridMethod("onCarDisconnect", &HybridTrackPlayerSpec::onCarDisconnect);
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
+index 457fd6c..b4b83f8 100644
+--- a/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
++++ b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
+@@ -55,6 +55,8 @@ namespace margelo::nitro::queueplayer { struct BrowseSnapshot; }
+ namespace margelo::nitro::queueplayer { struct BrowseItem; }
+ // Forward declaration of `MediaSearchRequest` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct MediaSearchRequest; }
++// Forward declaration of `PlaybackResumption` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct PlaybackResumption; }
+ // Forward declaration of `VoiceVocabulary` to properly resolve imports.
+ namespace margelo::nitro::queueplayer { struct VoiceVocabulary; }
+ // Forward declaration of `ServiceReadyReason` to properly resolve imports.
+@@ -94,6 +96,7 @@ namespace margelo::nitro::queueplayer { struct NowPlayingFormat; }
+ #include "BrowseItem.hpp"
+ #include <string>
+ #include "MediaSearchRequest.hpp"
++#include "PlaybackResumption.hpp"
+ #include "VoiceVocabulary.hpp"
+ #include "ServiceReadyReason.hpp"
+ #include "LookaheadCacheConfig.hpp"
+@@ -191,6 +194,7 @@ namespace margelo::nitro::queueplayer {
+       virtual std::function<void()> onSearchRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<BrowseItem>>>>>(const std::string& /* query */)>& callback) = 0;
+       virtual std::function<void()> onPlayFromSearchRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<TrackItem>>>>>(const MediaSearchRequest& /* request */)>& callback) = 0;
+       virtual std::function<void()> onPlayFromIdRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<std::vector<TrackItem>>>>>(const std::string& /* mediaId */)>& callback) = 0;
++      virtual std::function<void()> onPlaybackResumptionRequest(const std::function<std::shared_ptr<Promise<std::shared_ptr<Promise<PlaybackResumption>>>>()>& callback) = 0;
+       virtual void donateVoiceVocabulary(const VoiceVocabulary& vocabulary) = 0;
+       virtual std::function<void()> onCarConnect(const std::function<void()>& callback) = 0;
+       virtual std::function<void()> onCarDisconnect(const std::function<void()>& callback) = 0;
+diff --git a/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/PlaybackResumption.hpp b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/PlaybackResumption.hpp
+new file mode 100644
+index 0000000..abe4c91
+--- /dev/null
++++ b/node_modules/react-native-queue-player/nitrogen/generated/shared/c++/PlaybackResumption.hpp
+@@ -0,0 +1,93 @@
++///
++/// PlaybackResumption.hpp
++/// This file was generated by nitrogen. DO NOT MODIFY THIS FILE.
++/// https://github.com/mrousavy/nitro
++/// Copyright © Marc Rousavy @ Margelo
++///
++
++#pragma once
++
++#if __has_include(<NitroModules/JSIConverter.hpp>)
++#include <NitroModules/JSIConverter.hpp>
++#else
++#error NitroModules cannot be found! Are you sure you installed NitroModules properly?
++#endif
++#if __has_include(<NitroModules/NitroDefines.hpp>)
++#include <NitroModules/NitroDefines.hpp>
++#else
++#error NitroModules cannot be found! Are you sure you installed NitroModules properly?
++#endif
++#if __has_include(<NitroModules/JSIHelpers.hpp>)
++#include <NitroModules/JSIHelpers.hpp>
++#else
++#error NitroModules cannot be found! Are you sure you installed NitroModules properly?
++#endif
++#if __has_include(<NitroModules/PropNameIDCache.hpp>)
++#include <NitroModules/PropNameIDCache.hpp>
++#else
++#error NitroModules cannot be found! Are you sure you installed NitroModules properly?
++#endif
++
++// Forward declaration of `TrackItem` to properly resolve imports.
++namespace margelo::nitro::queueplayer { struct TrackItem; }
++
++#include "TrackItem.hpp"
++#include <vector>
++
++namespace margelo::nitro::queueplayer {
++
++  /**
++   * A struct which can be represented as a JavaScript object (PlaybackResumption).
++   */
++  struct PlaybackResumption final {
++  public:
++    std::vector<TrackItem> tracks     SWIFT_PRIVATE;
++    double startIndex     SWIFT_PRIVATE;
++    double startPositionSec     SWIFT_PRIVATE;
++
++  public:
++    PlaybackResumption() = default;
++    explicit PlaybackResumption(std::vector<TrackItem> tracks, double startIndex, double startPositionSec): tracks(tracks), startIndex(startIndex), startPositionSec(startPositionSec) {}
++
++  public:
++    friend bool operator==(const PlaybackResumption& lhs, const PlaybackResumption& rhs) = default;
++  };
++
++} // namespace margelo::nitro::queueplayer
++
++namespace margelo::nitro {
++
++  // C++ PlaybackResumption <> JS PlaybackResumption (object)
++  template <>
++  struct JSIConverter<margelo::nitro::queueplayer::PlaybackResumption> final {
++    static inline margelo::nitro::queueplayer::PlaybackResumption fromJSI(jsi::Runtime& runtime, const jsi::Value& arg) {
++      jsi::Object obj = arg.asObject(runtime);
++      return margelo::nitro::queueplayer::PlaybackResumption(
++        JSIConverter<std::vector<margelo::nitro::queueplayer::TrackItem>>::fromJSI(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "tracks"))),
++        JSIConverter<double>::fromJSI(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "startIndex"))),
++        JSIConverter<double>::fromJSI(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "startPositionSec")))
++      );
++    }
++    static inline jsi::Value toJSI(jsi::Runtime& runtime, const margelo::nitro::queueplayer::PlaybackResumption& arg) {
++      jsi::Object obj(runtime);
++      obj.setProperty(runtime, PropNameIDCache::get(runtime, "tracks"), JSIConverter<std::vector<margelo::nitro::queueplayer::TrackItem>>::toJSI(runtime, arg.tracks));
++      obj.setProperty(runtime, PropNameIDCache::get(runtime, "startIndex"), JSIConverter<double>::toJSI(runtime, arg.startIndex));
++      obj.setProperty(runtime, PropNameIDCache::get(runtime, "startPositionSec"), JSIConverter<double>::toJSI(runtime, arg.startPositionSec));
++      return obj;
++    }
++    static inline bool canConvert(jsi::Runtime& runtime, const jsi::Value& value) {
++      if (!value.isObject()) {
++        return false;
++      }
++      jsi::Object obj = value.getObject(runtime);
++      if (!nitro::isPlainObject(runtime, obj)) {
++        return false;
++      }
++      if (!JSIConverter<std::vector<margelo::nitro::queueplayer::TrackItem>>::canConvert(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "tracks")))) return false;
++      if (!JSIConverter<double>::canConvert(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "startIndex")))) return false;
++      if (!JSIConverter<double>::canConvert(runtime, obj.getProperty(runtime, PropNameIDCache::get(runtime, "startPositionSec")))) return false;
++      return true;
++    }
++  };
++
++} // namespace margelo::nitro
+diff --git a/node_modules/react-native-queue-player/src/TrackPlayer.nitro.ts b/node_modules/react-native-queue-player/src/TrackPlayer.nitro.ts
+index 3b5b2ee..abea715 100644
+--- a/node_modules/react-native-queue-player/src/TrackPlayer.nitro.ts
++++ b/node_modules/react-native-queue-player/src/TrackPlayer.nitro.ts
+@@ -19,6 +19,7 @@ import type {
+   LookaheadCacheConfig,
+   CacheStatus,
+   MediaSearchRequest,
++  PlaybackResumption,
+   BrowseItem,
+   BrowseSnapshot,
+   ShuffleResult,
+@@ -554,6 +555,19 @@ export interface TrackPlayer
+     callback: (mediaId: string) => Promise<TrackItem[]>
+   ): () => void;
+ 
++  /**
++   * **Android-only.** Resolves the queue to resume when a play request
++   * finds nothing loaded: a media-button press (headset, Bluetooth,
++   * One UI "Play last song") that cold-starts the app, or a controller
++   * play on an empty session. Return the saved queue; empty `tracks`
++   * means there is nothing to resume. The lib loads the result and
++   * Media3 starts playback; the handler must not call `setQueue` or
++   * `play` itself. Never invoked on iOS.
++   */
++  onPlaybackResumptionRequest(
++    callback: () => Promise<PlaybackResumption>
++  ): () => void;
++
+   /**
+    * **iOS-only.** Seed Siri's NLU with the consumer's catalog so voice
+    * queries like "Play Pearl Jam" resolve to the right strings. Maps
+diff --git a/node_modules/react-native-queue-player/src/index.ts b/node_modules/react-native-queue-player/src/index.ts
+index bbac804..4bcdcac 100644
+--- a/node_modules/react-native-queue-player/src/index.ts
++++ b/node_modules/react-native-queue-player/src/index.ts
+@@ -48,6 +48,7 @@ export type {
+   MediaSearchRepeatMode,
+   MediaSearchReleaseDateRange,
+   MediaSearchQueueLocation,
++  PlaybackResumption,
+   BrowseItem,
+   BrowseSection,
+   BrowseSnapshot,
+diff --git a/node_modules/react-native-queue-player/src/playbackService.ts b/node_modules/react-native-queue-player/src/playbackService.ts
+index 2061dfb..0357be5 100644
+--- a/node_modules/react-native-queue-player/src/playbackService.ts
++++ b/node_modules/react-native-queue-player/src/playbackService.ts
+@@ -4,6 +4,7 @@ import { getTrackPlayer } from './clients';
+ import type {
+   BrowseItem,
+   MediaSearchRequest,
++  PlaybackResumption,
+   ServiceReadyReason,
+   TrackItem,
+ } from './types';
+@@ -132,6 +133,14 @@ export interface PlaybackServiceHandler {
+    * tracks. `mediaId` matches a `BrowseItem.id` the consumer chose.
+    */
+   onPlayFromIdRequest?: (mediaId: string) => Promise<TrackItem[]>;
++  /**
++   * **Android-only.** Resolve the queue to resume when a play request
++   * finds nothing loaded, e.g. a media-button press that cold-starts
++   * the app. Return the saved queue; empty `tracks` means there is
++   * nothing to resume. The lib loads the result and starts playback;
++   * do not call `setQueue` or `play` from the handler.
++   */
++  onPlaybackResumptionRequest?: () => Promise<PlaybackResumption>;
+   /**
+    * Fired when the FIRST automotive controller connects this session
+    * (CarPlay scene attach, Android Auto MediaController bind, etc).
+@@ -279,6 +288,9 @@ export function registerPlaybackService(factory: PlaybackServiceFactory): void {
+   if (handler.onPlayFromIdRequest) {
+     next.push(player.onPlayFromIdRequest(handler.onPlayFromIdRequest));
+   }
++  if (handler.onPlaybackResumptionRequest) {
++    next.push(player.onPlaybackResumptionRequest(handler.onPlaybackResumptionRequest));
++  }
+   if (handler.onCarConnect) {
+     next.push(player.onCarConnect(handler.onCarConnect));
+   }
+diff --git a/node_modules/react-native-queue-player/src/types.ts b/node_modules/react-native-queue-player/src/types.ts
+index b1347a9..bee1422 100644
+--- a/node_modules/react-native-queue-player/src/types.ts
++++ b/node_modules/react-native-queue-player/src/types.ts
+@@ -1215,6 +1215,17 @@ export interface BrowseItem {
+   hasChildren?: boolean;
+ }
+ 
++/**
++ * The queue to resume, returned from `onPlaybackResumptionRequest`.
++ * `startIndex` is the track to start on; `startPositionSec` is the
++ * offset into that track. Empty `tracks` means nothing to resume.
++ */
++export interface PlaybackResumption {
++  tracks: TrackItem[];
++  startIndex: number;
++  startPositionSec: number;
++}
++
+ /**
+  * Reason code for `onServiceReady` — distinguishes the very first
+  * service-bind in a JS-process lifetime (`first-bind`) from a later
