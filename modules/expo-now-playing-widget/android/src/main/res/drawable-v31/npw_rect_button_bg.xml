@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/npw_surface" />
+    <corners android:radius="@android:dimen/system_app_widget_background_radius" />
+</shape>

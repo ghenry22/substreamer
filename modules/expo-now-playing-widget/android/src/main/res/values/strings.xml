@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Defaults until the app pushes translated labels; the widget picker uses the name and description. -->
+<resources>
+    <string name="npw_name">Now playing</string>
+    <string name="npw_description">See and control what is playing</string>
+    <string name="npw_nothing_playing">Nothing Playing</string>
+    <string name="npw_play">Play</string>
+    <string name="npw_previous">Previous</string>
+    <string name="npw_next">Next</string>
+    <string name="npw_repeat">Repeat</string>
+    <string name="npw_shuffle">Shuffle queue</string>
+    <string name="npw_no_cover">No cover</string>
+</resources>

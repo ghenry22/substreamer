@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/npw_description"
+    android:initialLayout="@layout/npw_widget_default"
+    android:minWidth="@dimen/npw_def_width"
+    android:minHeight="@dimen/npw_def_height"
+    android:minResizeHeight="0dp"
+    android:minResizeWidth="@dimen/npw_def_width"
+    android:previewLayout="@layout/npw_widget_docked_thin"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellWidth="3"
+    android:targetCellHeight="2"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

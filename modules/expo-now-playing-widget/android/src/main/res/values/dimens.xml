@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<resources>
+    <dimen name="npw_spacing_small">8dp</dimen>
+    <dimen name="npw_spacing_mid_medium">12dp</dimen>
+    <dimen name="npw_spacing_medium">16dp</dimen>
+    <dimen name="npw_touchable">48dp</dimen>
+    <dimen name="npw_corners_large">16dp</dimen>
+    <dimen name="npw_corners_full">128dp</dimen>
+    <dimen name="npw_def_width">180dp</dimen>
+    <dimen name="npw_def_height">100dp</dimen>
+</resources>

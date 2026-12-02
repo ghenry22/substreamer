@@ -260,7 +260,7 @@ src/
   test-utils/   test helpers
 modules/        local Expo native modules (expo-async-fs, expo-ssl-trust, expo-gzip,
                 expo-image-colors, expo-image-resize, expo-move-to-back,
-                expo-backup-exclusions, subsonic-api)
+                expo-backup-exclusions, expo-now-playing-widget, subsonic-api)
 plans/          local working docs — plans, reports, handovers (gitignored)
 docs/           the GitHub Pages SITE (index.html, privacy, assets). Never put a plan or
                 report here — it publishes to the public website

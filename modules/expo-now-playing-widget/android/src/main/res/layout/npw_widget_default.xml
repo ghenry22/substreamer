@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/npw_bg_sharp"
+    android:backgroundTint="@color/npw_surface"
+    android:theme="@style/NowPlayingWidget.Theme"
+    tools:ignore="Overdraw">
+
+    <android.widget.ImageView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:alpha="0.275"
+        android:contentDescription="@string/npw_no_cover"
+        android:scaleType="centerCrop"
+        android:src="@drawable/npw_ic_note"
+        android:tint="@color/npw_primary" />
+
+    <android.widget.TextView
+        android:id="@+id/npw_default_text"
+        style="@style/NowPlayingWidget.Text.Primary"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:ellipsize="none"
+        android:gravity="center"
+        android:padding="@dimen/npw_spacing_medium"
+        android:singleLine="false"
+        android:text="@string/npw_nothing_playing"
+        android:textAlignment="center" />
+
+</FrameLayout>

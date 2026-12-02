@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:baselineAligned="false"
+    android:orientation="horizontal"
+    android:theme="@style/NowPlayingWidget.Theme">
+
+
+    <FrameLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:background="@drawable/npw_rect_button_bg">
+
+        <android.widget.ImageButton
+            android:id="@+id/widget_skip_prev"
+            style="@style/NowPlayingWidget.Button"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="@string/npw_previous"
+            android:src="@drawable/npw_ic_skip_prev" />
+    </FrameLayout>
+
+
+    <android.widget.ImageButton
+        android:id="@+id/widget_play_pause"
+        style="@style/NowPlayingWidget.PlayPause"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:contentDescription="@string/npw_play"
+        android:src="@drawable/npw_ic_play" />
+
+    <FrameLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:background="@drawable/npw_rect_button_bg">
+
+        <android.widget.ImageButton
+            android:id="@+id/widget_skip_next"
+            style="@style/NowPlayingWidget.Button"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="@string/npw_next"
+            android:src="@drawable/npw_ic_skip_next" />
+
+    </FrameLayout>
+
+</LinearLayout>

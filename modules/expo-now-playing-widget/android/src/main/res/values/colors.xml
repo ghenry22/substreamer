@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="npw_surface">#FFF8F9FF</color>
+    <color name="npw_primary">#FF415F91</color>
+    <color name="npw_on_primary">#FFFFFFFF</color>
+    <color name="npw_control">#FF191C20</color>
+    <color name="npw_text_secondary">#FF44474E</color>
+    <color name="npw_surface_inverse">#FF2E3036</color>
+    <color name="npw_on_surface_inverse">#FFEFF0F7</color>
+</resources>
