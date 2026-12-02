@@ -52,6 +52,7 @@ import {
   SONG_LIST_COLS,
   countSongs,
   deleteAlbumSongsNotIn,
+  listRandomSongs,
   listSongs,
   songListRowToChild,
   listSongsBefore,
@@ -415,6 +416,23 @@ describe('songs repository', () => {
     expect(rows.map((r) => r.moods)).toEqual([['loud'], undefined, undefined]);
   });
 
+
+  it('lists random songs, capped by the limit or all of them with none', async () => {
+    await upsertSongs(db(), [
+      song('s1', 'One', { genres: ['Rock'] }),
+      song('s2', 'Two'),
+      song('s3', 'Three'),
+    ]);
+
+    const capped = await listRandomSongs(db(), 2);
+    expect(capped).toHaveLength(2);
+    expect(new Set(capped.map((r) => r.id)).size).toBe(2);
+
+    const all = await listRandomSongs(db(), null);
+    expect(all.map((r) => r.id).sort()).toEqual(['s1', 's2', 's3']);
+    // Rows come back hydrated like the browse list's.
+    expect(all.find((r) => r.id === 's1')?.genres).toEqual(['Rock']);
+  });
 
   it('upserts + A–Z lists + orders album detail by disc/track', async () => {
     await upsertAlbums(db(), [album('a1', 'Alpha')]);

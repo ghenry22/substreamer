@@ -90,6 +90,10 @@ export type ArtistPlayMode = 'topSongs' | 'allSongs';
 /** Track-count options for the RNQP lookahead cache (tracks prefetched ahead).
  *  `1` is for metered or tight-storage setups: still gapless into the next track,
  *  without pulling a run of tracks the listener may skip past. */
+/** The Library shuffle button's queue size choices; null queues the whole library. */
+export const SHUFFLE_ALL_LIMITS = [100, 250, 500, 1000, 2500, null] as const;
+export type ShuffleAllLimit = (typeof SHUFFLE_ALL_LIMITS)[number];
+
 export const LOOKAHEAD_COUNTS = [1, 3, 5, 10, 20] as const;
 export type LookaheadCount = (typeof LOOKAHEAD_COUNTS)[number];
 
@@ -164,6 +168,8 @@ export interface PlaybackSettingsState {
   remoteControlMode: RemoteControlMode;
   /** Whether artist play/shuffle uses top songs or all songs. */
   artistPlayMode: ArtistPlayMode;
+  /** The most songs the Library shuffle button queues. null = the whole library. */
+  shuffleAllLimit: ShuffleAllLimit;
 
   /** Whether the RNQP lookahead cache is enabled (proactive prefetch of upcoming tracks). */
   lookaheadEnabled: boolean;
@@ -196,6 +202,7 @@ export interface PlaybackSettingsState {
   setSkipForwardInterval: (interval: SkipInterval) => void;
   setRemoteControlMode: (mode: RemoteControlMode) => void;
   setArtistPlayMode: (mode: ArtistPlayMode) => void;
+  setShuffleAllLimit: (limit: ShuffleAllLimit) => void;
   setLookaheadEnabled: (enabled: boolean) => void;
   setLookaheadCount: (count: LookaheadCount) => void;
   setScrobbleTrigger: (trigger: ScrobbleTrigger) => void;
@@ -241,6 +248,7 @@ export const playbackSettingsStore = create<PlaybackSettingsState>()(
       skipForwardInterval: 30,
       remoteControlMode: 'skip-track',
       artistPlayMode: 'topSongs',
+      shuffleAllLimit: 500,
       lookaheadEnabled: true,
       lookaheadCount: 3,
       scrobbleTrigger: 50,
@@ -262,6 +270,7 @@ export const playbackSettingsStore = create<PlaybackSettingsState>()(
       setSkipForwardInterval: (skipForwardInterval) => set({ skipForwardInterval }),
       setRemoteControlMode: (remoteControlMode) => set({ remoteControlMode }),
       setArtistPlayMode: (artistPlayMode) => set({ artistPlayMode }),
+      setShuffleAllLimit: (shuffleAllLimit) => set({ shuffleAllLimit }),
       setLookaheadEnabled: (lookaheadEnabled) => set({ lookaheadEnabled }),
       setLookaheadCount: (lookaheadCount) => set({ lookaheadCount }),
       setScrobbleTrigger: (scrobbleTrigger) => set({ scrobbleTrigger }),
@@ -289,6 +298,7 @@ export const playbackSettingsStore = create<PlaybackSettingsState>()(
         skipForwardInterval: state.skipForwardInterval,
         remoteControlMode: state.remoteControlMode,
         artistPlayMode: state.artistPlayMode,
+        shuffleAllLimit: state.shuffleAllLimit,
         lookaheadEnabled: state.lookaheadEnabled,
         lookaheadCount: state.lookaheadCount,
         scrobbleTrigger: state.scrobbleTrigger,

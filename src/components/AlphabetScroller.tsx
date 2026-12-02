@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   PanResponder,
   StyleSheet,
@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 
 import { useTheme } from '../hooks/useTheme';
+import { fastScrollStore } from '../store/fastScrollStore';
 import { selectionAsync } from '../utils/haptics';
 
 const ALPHABET = '#ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
@@ -113,6 +114,7 @@ export const AlphabetScroller = memo(function AlphabetScroller({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: (evt: GestureResponderEvent) => {
+        fastScrollStore.getState().setFastScrolling(true);
         handleTouch(evt.nativeEvent.pageY);
       },
       onPanResponderMove: (evt: GestureResponderEvent) => {
@@ -120,12 +122,17 @@ export const AlphabetScroller = memo(function AlphabetScroller({
       },
       onPanResponderRelease: () => {
         lastLetter.current = null;
+        fastScrollStore.getState().setFastScrolling(false);
       },
       onPanResponderTerminate: () => {
         lastLetter.current = null;
+        fastScrollStore.getState().setFastScrolling(false);
       },
     })
   ).current;
+
+  // A scroller unmounted mid-drag gets no release; do not leave the flag set.
+  useEffect(() => () => fastScrollStore.getState().setFastScrolling(false), []);
 
   // Measure the inner letter strip (not the full-height outer container)
   const stripRef = useRef<ViewInstance>(null);
@@ -161,13 +168,18 @@ export const AlphabetScroller = memo(function AlphabetScroller({
   );
 });
 
+const RIGHT = 2;
+const WIDTH = 20;
+/** How far in from the right edge the scroller reaches; overlays keep clear of it. */
+export const ALPHABET_SCROLLER_EDGE = RIGHT + WIDTH;
+
 const styles = StyleSheet.create({
   container: {
     position: 'absolute',
-    right: 2,
+    right: RIGHT,
     top: 0,
     bottom: 0,
-    width: 20,
+    width: WIDTH,
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 10,
