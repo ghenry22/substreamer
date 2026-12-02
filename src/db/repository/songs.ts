@@ -373,6 +373,16 @@ export async function listSongsBefore(
 
 export const countSongs = (db: InternalDb): Promise<number> => countRows(db, 'songs');
 
+/** Songs from the whole library in random order; `limit` null returns every song. */
+export async function listRandomSongs(db: InternalDb, limit: number | null): Promise<SongListRow[]> {
+  const rows = await db.getAllAsync<SongListRow>(
+    `SELECT ${SONG_LIST_COLS} FROM songs ORDER BY RANDOM()` + (limit === null ? '' : ' LIMIT ?'),
+    limit === null ? [] : [limit],
+  );
+  await hydrateSongRows(db, rows);
+  return rows;
+}
+
 /**
  * Drop this album's songs that the server no longer lists. Servers that derive song ids
  * from path+tags (Navidrome et al.) emit fresh ids after a re-tag, and since nothing

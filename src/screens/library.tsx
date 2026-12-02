@@ -5,11 +5,16 @@ import { useTranslation } from 'react-i18next';
 
 import { EmptyState } from '../components/EmptyState';
 import { SegmentControl } from '../components/SegmentControl';
+import { ShuffleAllButton } from '../components/ShuffleAllButton';
+import { countSongs } from '../db/repository/songs';
 import { useTheme } from '../hooks/useTheme';
 import { runWhenIdle } from '../utils/runWhenIdle';
+import { fastScrollStore } from '../store/fastScrollStore';
 import { filterBarStore } from '../store/filterBarStore';
 import { offlineModeStore } from '../store/offlineModeStore';
+import { getDb } from '../store/persistence/db';
 import { searchStore } from '../store/searchStore';
+import { syncStatusStore } from '../store/syncStatusStore';
 import {
   layoutPreferencesStore,
   type ItemLayout,
@@ -115,6 +120,35 @@ export function LibraryScreen() {
   const favoritesOnly = filterBarStore((s) => s.favoritesOnly);
   const offlineMode = offlineModeStore((s) => s.offlineMode);
 
+  // Like Auxio, no shuffle button before the library has songs to shuffle.
+  const libraryUpdatedAt = syncStatusStore((s) => s.libraryLastUpdatedAt);
+  const [hasSongs, setHasSongs] = useState(false);
+  useEffect(() => {
+    if (!isFocused) return;
+    let alive = true;
+    const db = getDb();
+    if (!db) return;
+    countSongs(db)
+      .then((n) => {
+        if (alive) setHasSongs(n > 0);
+      })
+      .catch(() => {
+        // Keeps the last answer; the next focus or sync asks again.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isFocused, libraryUpdatedAt]);
+  const isFastScrolling = fastScrollStore((s) => s.isFastScrolling);
+  // Auxio has no shuffle on its Playlists tab and hides it while fast scrolling; the
+  // Artists tab has nothing to show under the Downloaded filter.
+  const showShuffle =
+    contentReady &&
+    hasSongs &&
+    !isFastScrolling &&
+    activeSegment !== 'playlists' &&
+    !(activeSegment === 'artists' && downloadedOnly);
+
   const segmentHeight = 52;
   const contentInsetTop = headerHeight + segmentHeight;
 
@@ -182,6 +216,9 @@ export function LibraryScreen() {
       <View style={[styles.segmentOverlay, { top: headerHeight }]}>
         <SegmentControl segments={segments} selected={activeSegment} onSelect={setActiveSegment} />
       </View>
+      {showShuffle && (
+        <ShuffleAllButton downloadedOnly={downloadedOnly} favoritesOnly={favoritesOnly} />
+      )}
     </View>
   );
 }

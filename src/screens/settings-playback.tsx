@@ -14,6 +14,7 @@ import { PlaybackModeCard } from '../components/settings/PlaybackModeCard';
 import { PlayerControlsCard } from '../components/settings/PlayerControlsCard';
 import { RemoteControlsCard } from '../components/settings/RemoteControlsCard';
 import { ReplayGainCard } from '../components/settings/ReplayGainCard';
+import { ShuffleAllLimitCard } from '../components/settings/ShuffleAllLimitCard';
 import { SkipIntervalsCard } from '../components/settings/SkipIntervalsCard';
 import { StreamingCard } from '../components/settings/StreamingCard';
 import { StreamFormatSheet } from '../components/StreamFormatSheet';
@@ -47,6 +48,7 @@ export function SettingsPlaybackScreen() {
   const playbackMode = playbackSettingsStore((s) => s.playbackMode);
   const crossfadeDurationMs = playbackSettingsStore((s) => s.crossfadeDurationMs);
   const replayGainMode = playbackSettingsStore((s) => s.replayGainMode);
+  const shuffleAllLimit = playbackSettingsStore((s) => s.shuffleAllLimit);
 
   const isDefault =
     maxBitRate === null &&
@@ -63,7 +65,8 @@ export function SettingsPlaybackScreen() {
     lookaheadCount === 3 &&
     playbackMode === 'gapless' &&
     crossfadeDurationMs === 5000 &&
-    replayGainMode === 'off';
+    replayGainMode === 'off' &&
+    shuffleAllLimit === 500;
 
   const handleResetDefaults = useCallback(() => {
     confirm({
@@ -88,6 +91,7 @@ export function SettingsPlaybackScreen() {
         s.setPlaybackMode('gapless');
         s.setCrossfadeDurationMs(5000);
         s.setReplayGainMode('off');
+        s.setShuffleAllLimit(500);
         updateRemoteCapabilities();
         void applyLookaheadCacheConfig();
         void applyPlaybackMode();
@@ -111,6 +115,7 @@ export function SettingsPlaybackScreen() {
           <PlaybackModeCard />
           <LookaheadCacheCard />
           <PlayerControlsCard />
+          <ShuffleAllLimitCard />
           <SkipIntervalsCard />
           <RemoteControlsCard />
           {/* Battery-optimization exemption — affects background playback, so it
