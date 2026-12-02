@@ -17,6 +17,7 @@ import { getTrackPlayer } from 'react-native-queue-player';
 
 import { errMessage } from '../utils/errorMessage';
 import { installHeadlessMediaService } from './headlessMediaService';
+import { installNowPlayingWidgetService } from './nowPlayingWidgetService';
 import { LOOKAHEAD_MAX_CACHE_MB } from '../store/playbackSettingsStore';
 import { ensureNowPlayingPlaceholderUri } from './nowPlayingPlaceholder';
 
@@ -60,6 +61,7 @@ void getTrackPlayer()
     // idempotent; this covers the cold car / Siri / Assistant wake that runs
     // this bundle before any screen (or login) mounts.
     installHeadlessMediaService();
+    installNowPlayingWidgetService();
   })
   .catch((e) => {
     // eslint-disable-next-line no-console

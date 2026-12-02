@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="npw_surface">@android:color/system_accent1_50</color>
+    <color name="npw_primary">@android:color/system_accent1_600</color>
+    <color name="npw_on_primary">@android:color/system_accent1_50</color>
+    <color name="npw_control">@android:color/system_neutral1_900</color>
+    <color name="npw_text_secondary">@android:color/system_neutral2_700</color>
+    <color name="npw_surface_inverse">@android:color/system_neutral1_800</color>
+    <color name="npw_on_surface_inverse">@android:color/system_neutral1_50</color>
+</resources>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Ported from Auxio (https://github.com/OxygenCobalt/Auxio), Copyright (c) 2021 Auxio Project,
+  GPL-3.0-or-later. Adapted for Substreamer.
+-->
+<resources>
+    <!-- Root of the dotted names below, which name it as their implicit parent. -->
+    <style name="NowPlayingWidget" />
+
+    <style name="NowPlayingWidget.Theme" parent="@android:style/Theme.DeviceDefault.DayNight" />
+
+    <style name="NowPlayingWidget.Text">
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+
+    <style name="NowPlayingWidget.Text.Primary">
+        <item name="android:textColor">@color/npw_control</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="NowPlayingWidget.Text.Secondary">
+        <item name="android:textColor">@color/npw_text_secondary</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <style name="NowPlayingWidget.Button" parent="@android:style/Widget.DeviceDefault.Button.Borderless">
+        <item name="android:minHeight">@dimen/npw_touchable</item>
+        <item name="android:background">?android:attr/selectableItemBackgroundBorderless</item>
+    </style>
+
+    <style name="NowPlayingWidget.PlayPause" parent="@android:style/Widget.DeviceDefault.Button.Borderless">
+        <item name="android:minWidth">@dimen/npw_touchable</item>
+        <item name="android:background">@drawable/npw_fab_paused</item>
+        <item name="android:tint">@color/npw_on_primary</item>
+    </style>
+</resources>

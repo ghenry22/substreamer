@@ -1,0 +1,15 @@
+{
+  "name": "expo-now-playing-widget",
+  "version": "1.0.0",
+  "description": "Android home-screen widget showing and controlling what is playing, ported from Auxio's",
+  "author": "Gaven Henry",
+  "license": "GPL-3.0-or-later",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {},
+  "peerDependencies": {
+    "expo": "*",
+    "react": "*",
+    "react-native": "*"
+  }
+}
