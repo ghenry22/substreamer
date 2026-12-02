@@ -138,6 +138,7 @@ import {
   clearQueue,
   togglePlayPause,
   playTrack,
+  resolvePlaybackResumption,
 } from '../playerService';
 
 const rnqp = require('react-native-queue-player');
@@ -278,5 +279,79 @@ describe('hydration guard', () => {
     await playPromise;
     expect(mockTP.setQueue).toHaveBeenCalledTimes(2);
     expect(mockTP.play).toHaveBeenCalled();
+  });
+});
+
+describe('resolvePlaybackResumption (media-button cold start)', () => {
+  it('hands back the saved queue at the saved track and position without loading it', async () => {
+    const queue = [makeChild('a'), makeChild('b'), makeChild('c')];
+    mockGetPersistedQueue.mockReturnValue({ queue, currentTrackIndex: 2 });
+    mockGetPersistedPosition.mockReturnValue({ trackId: 'c', position: 30 });
+
+    const resumption = await resolvePlaybackResumption();
+
+    expect(resumption?.tracks.map((t) => t.id)).toEqual(['a', 'b', 'c']);
+    expect(resumption?.startIndex).toBe(2);
+    expect(resumption?.startPositionSec).toBe(30);
+    // RNQP loads and plays the result; loading it here too would race that.
+    expect(mockTP.setQueue).not.toHaveBeenCalled();
+    expect(mockTP.play).not.toHaveBeenCalled();
+    // The store shows the resumed queue, as after a normal boot restore.
+    expect(mockSetQueue).toHaveBeenCalledWith(queue);
+  });
+
+  it('starts the saved track from the top when the saved position is for another track', async () => {
+    mockGetPersistedQueue.mockReturnValue({ queue: [makeChild('a'), makeChild('b')], currentTrackIndex: 0 });
+    mockGetPersistedPosition.mockReturnValue({ trackId: 'b', position: 12 });
+
+    const resumption = await resolvePlaybackResumption();
+
+    expect(resumption?.startIndex).toBe(0);
+    expect(resumption?.startPositionSec).toBe(0);
+  });
+
+  it('has nothing to resume without a saved queue', async () => {
+    expect((await resolvePlaybackResumption()).tracks).toEqual([]);
+  });
+
+  it('has nothing to resume when no saved track is playable, and clears the stale queue', async () => {
+    subsonicMocks.streamUrl = null;
+    mockGetPersistedQueue.mockReturnValue({ queue: [makeChild('a')], currentTrackIndex: 0 });
+
+    expect((await resolvePlaybackResumption()).tracks).toEqual([]);
+    expect(mockSetQueue).toHaveBeenCalledWith([]);
+  });
+
+  it('holds off playTrack until the resumption queue is built', async () => {
+    mockGetPersistedQueue.mockReturnValue({ queue: [makeChild('a')], currentTrackIndex: 0 });
+    const { waitForTrackMapsReady } = jest.requireMock('../musicCacheService');
+    let releaseBuild: () => void = () => {};
+    waitForTrackMapsReady.mockImplementationOnce(
+      () => new Promise<void>((r) => { releaseBuild = r; }),
+    );
+
+    const resumptionPromise = resolvePlaybackResumption();
+    await drainHydration(); // the resumption build is now stalled
+    const playPromise = playTrack(makeChild('new-1'), [makeChild('new-1')]);
+    await drainHydration();
+    expect(mockTP.setQueue).not.toHaveBeenCalled();
+
+    releaseBuild();
+    await resumptionPromise;
+    await playPromise;
+    expect(mockTP.setQueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('a UI boot after the resumption adopts it instead of loading the queue again', async () => {
+    mockGetPersistedQueue.mockReturnValue({ queue: [makeChild('a'), makeChild('b')], currentTrackIndex: 1 });
+    mockGetPersistedPosition.mockReturnValue({ trackId: 'b', position: 20 });
+
+    await resolvePlaybackResumption();
+    restorePersistedQueueAfterBoot();
+    await drainHydration();
+
+    // A second load would restart the track RNQP is resuming at the saved position.
+    expect(mockTP.setQueue).not.toHaveBeenCalled();
+    expect(mockTP.seekTo).not.toHaveBeenCalled();
   });
 });

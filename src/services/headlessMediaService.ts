@@ -26,7 +26,12 @@ import { getTrackPlayer, registerPlaybackService, SectionIcon } from 'react-nati
 
 import type { AlbumID3, Child, Playlist } from './subsonicService';
 import { buildPlayableQueue } from './playerHelpers';
-import { playTrack, initPlayer } from './playerService';
+import {
+  playTrack,
+  initPlayer,
+  resolvePlaybackResumption,
+  NO_PLAYBACK_RESUMPTION,
+} from './playerService';
 import { initScrobbleService } from './scrobbleService';
 import { resolveDisplayImage, resolveDisplayImages } from './imageCacheService';
 import { coverArtForAlbum, coverArtForPlaylist } from '../utils/coverArtId';
@@ -719,6 +724,15 @@ const handler: PlaybackServiceHandler = {
     void playTrack(queue[0], queue, null);
     const { rnTracks } = await buildPlayableQueue(queue);
     return rnTracks;
+  },
+  // A media-button press that cold-started the app (One UI "Play last song",
+  // Bluetooth, headset): hand back the saved queue for RNQP to load and play.
+  onPlaybackResumptionRequest: async () => {
+    // A pending re-key blocks server content. Narrowing to downloads, as browse does,
+    // would prune the saved queue, so resume nothing until the re-key has run.
+    if (!headlessSessionReady() || shouldBlockContent()) return NO_PLAYBACK_RESUMPTION;
+    await ensureHeadlessDataReady();
+    return resolvePlaybackResumption();
   },
   onCarConnect: () => {
     // RNQP sets its native connection flag BEFORE firing this callback, so the
