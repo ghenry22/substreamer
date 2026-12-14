@@ -3142,6 +3142,19 @@ describe('redownloadTrack', () => {
     expect(await redownloadTrack('album-1', 't1')).toBe(true);
   });
 
+  it('downloads to its own tmp file, not the one the queue uses', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { File } = require('expo-file-system');
+    File.downloadFileAsync.mockResolvedValue(undefined);
+    mockFileExists = true;
+    mockFileSize = 8000;
+    seedSong(makeCachedSong('t1'));
+    seedItem('album-1', { type: 'album', songIds: ['t1'] });
+    await redownloadTrack('album-1', 't1');
+    const calls = File.downloadFileAsync.mock.calls;
+    expect(calls[calls.length - 1][1].uri).toMatch(/\/t1\.[a-z0-9]+\.redownload\.tmp$/);
+  });
+
   it('uses downloadFormat extension when not raw', async () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { File } = require('expo-file-system');

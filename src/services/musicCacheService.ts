@@ -1667,7 +1667,9 @@ export async function redownloadTrack(
 
   try {
     const dest = new File(albumDir, fileName);
-    const tmp = new File(albumDir, `${fileName}.tmp`);
+    // Not the queue's `${fileName}.tmp`: the queue can be re-transferring this
+    // same track after a format change, and the two must not share a file.
+    const tmp = new File(albumDir, `${fileName}.redownload.tmp`);
     if (tmp.exists) {
       try { tmp.delete(); } catch { /* best-effort */ }
     }
