@@ -911,19 +911,38 @@ describe('the paging contract: request N at an offset, a short reply is the end'
     expect(syncStatusStore.getState().librarySyncComplete).toBe(true);
   });
 
-  it('asks for full-size pages on the fast path and spec-capped pages on the slow one', async () => {
-    // 500 is the documented `getAlbumList2` ceiling and servers clamp to it; search3 has
-    // no such cap, and halving its page size doubles the request count on a big library.
+  it('asks for spec-capped pages on both paths', async () => {
+    // 500 is the documented `getAlbumList2` ceiling, and Koel refuses a larger `search3` count.
     __setPageSizesForTest();
     syncStatusStore.setState({ syncStrategy: 'search3' });
     await runNormalizedLibrarySync({});
-    expect(mockSearchAlbumsPage.mock.calls[0][0]).toBe(1000);
+    expect(mockSearchAlbumsPage.mock.calls[0][0]).toBe(500);
+    expect(mockSearchSongsPage.mock.calls[0][0]).toBe(500);
 
     syncStatusStore.getState().resetLibrarySync();
     syncStatusStore.setState({ syncStrategy: 'basic', albumSyncStrategy: null });
     mockGetAlbumsPageByName.mockClear();
     await runNormalizedLibrarySync({});
     expect(mockGetAlbumsPageByName.mock.calls[0][0]).toBe(500);
+  });
+
+  it('completes on a server that refuses search3 counts above 500', async () => {
+    // Koel fails the whole request instead of clamping, so an oversized page never syncs.
+    const refuseAbove500 = <T,>(serve: (count: number, offset: number) => Promise<T[]>) =>
+      (count: number, offset: number) =>
+        count > 500 ? Promise.reject(new Error('Required parameter is missing.')) : serve(count, offset);
+    __setPageSizesForTest();
+    syncStatusStore.setState({ syncStrategy: 'search3' });
+    mockSearchAlbumsPage.mockImplementation(refuseAbove500(conformant(501)));
+    mockSearchSongsPage.mockImplementation(
+      refuseAbove500((count, offset) => Promise.resolve(mockSongsData.slice(offset, offset + count))),
+    );
+
+    await runNormalizedLibrarySync({});
+
+    expect(await countAlbums(db())).toBe(501);
+    expect(await countSongs(db())).toBe(10);
+    expect(syncStatusStore.getState().librarySyncComplete).toBe(true);
   });
 });
 

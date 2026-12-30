@@ -134,7 +134,8 @@ Ampache's Subsonic API was originally based on Subsonic 1.11.0, which only suppo
 ## Library enumeration and paging
 
 How each server implements `search3` (the fast full-library path) and `getAlbumList2` (the
-per-album path), established by reading the sources in `reference/` on 2026-08-17.
+per-album path), established by reading the sources in `reference/` on 2026-08-17 (Koel: tag
+v10.0.0, read on 2026-12-30).
 
 ### The contract
 
@@ -159,8 +160,12 @@ means the end of results**.
 | Nextcloud Music | SQL `LIMIT`/`OFFSET` | yes | **500** — *"the API spec limits the maximum amount to 500"* | `SubsonicController.php:1686`, `:1903-1914` |
 | Ampache | `limit`/`offset` into its Search engine | yes | none seen | `Module/Api/OpenSubsonic_Api.php:4457-4490` |
 | MiniMediaSonicServer | **primary-key range, no `LIMIT`** | **no** | none seen | `SearchSyncRepository.cs:41,97,193` |
+| Koel | SQL `LIMIT`/`OFFSET` | yes | **500**, a larger `size` is refused | `app/Repositories/AlbumRepository.php:317-332`, `SongRepository.php:283-297`, `app/Http/Requests/Subsonic/GetAlbumList2Request.php:31` |
 
-`search3`'s `albumCount`/`songCount` are uncapped on every server read.
+Koel fails a `search3` request whose `albumCount`, `songCount` or `artistCount` is above **500**
+(`app/Http/Requests/Subsonic/Search3Request.php:15,17,19`) with error 10, "Required parameter is
+missing." (`app/Exceptions/SubsonicAwareErrorRenderer.php:24`). It does not clamp. `albumCount` and
+`songCount` are uncapped on every other server above.
 
 ### A short page means end-of-results
 
@@ -219,8 +224,8 @@ Ours handles all of it via optional chaining plus a fallback, on every page fetc
 
 ### Page sizes we request
 
-`search3` counts are uncapped on every server read, so the fast path uses **1000** for albums and
-songs. `getAlbumList2` has a documented spec maximum of **500**, which we honour on the slow path
+The fast path uses **500** for albums and songs, the largest `search3` count Koel accepts.
+`getAlbumList2` has a documented spec maximum of **500**, which we honour on the slow path
 for every server — Gonic does not enforce it, but the spec is the contract.
 
 ### Empty-query (`query=""`) support

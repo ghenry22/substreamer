@@ -66,21 +66,21 @@ import {
   searchSongsPage,
 } from './subsonicService';
 
-// Page sizes. `search3` counts are uncapped on every server read; `getAlbumList2` has a
-// documented spec maximum of 500 which we honour everywhere. See SERVERS.md.
+// Page sizes. `getAlbumList2` has a documented spec maximum of 500, and Koel refuses a
+// `search3` count above 500, so every path asks for 500. See SERVERS.md.
 //
 // `let` rather than `const` solely so tests can shrink them: paging behaviour is defined
 // by "a page shorter than requested is the last one", which a fixture cannot express
-// without either 1000-row fixtures or an adjustable page size.
-let ALBUM_PAGE = 1000;
-let SONG_PAGE = 1000;
+// without either 500-row fixtures or an adjustable page size.
+let ALBUM_PAGE = 500;
+let SONG_PAGE = 500;
 let BASIC_PAGE = 500;
 
 /** Test-only: shrink the page sizes so a small fixture can produce a FULL page and
  *  therefore a real multi-page enumeration. Pass no argument to restore. */
 export function __setPageSizesForTest(sizes?: { album?: number; song?: number; basic?: number }): void {
-  ALBUM_PAGE = sizes?.album ?? 1000;
-  SONG_PAGE = sizes?.song ?? 1000;
+  ALBUM_PAGE = sizes?.album ?? 500;
+  SONG_PAGE = sizes?.song ?? 500;
   BASIC_PAGE = sizes?.basic ?? 500;
 }
 /** Update the progress bar every N song pages — the bar doesn't need per-page precision. */
@@ -733,8 +733,6 @@ async function doNormalizedSync(
     const resumedAlbumTransport = syncStatusStore.getState().albumSyncStrategy;
     const useBasic = (resumedAlbumTransport ?? strat) === 'basic';
     const transport: SyncStrategy = useBasic ? 'basic' : 'search3';
-    // The fast path is uncapped on every server we support; getAlbumList2 has a
-    // documented spec maximum of 500 that we honour everywhere. See SERVERS.md.
     const requested = useBasic ? BASIC_PAGE : ALBUM_PAGE;
     // Discards a cursor left by the OTHER transport, atomically. Seed `albumOffset`
     // only afterwards — reading it first would resume at the foreign offset the
